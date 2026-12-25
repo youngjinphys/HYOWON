@@ -15,7 +15,7 @@ set(
     CACHE PATH
     "Optional coherent FFTW installation prefix for headers, base/threads libraries, and FFTW-MPI")
 
-project(HYOWON VERSION 0.2.0 LANGUAGES CXX C)
+project(HYOWON VERSION 0.2.1 LANGUAGES CXX C)
 set(HYOWON_RELEASE_STAGE "Release")
 
 # Source provenance is refreshed before the executables build; see

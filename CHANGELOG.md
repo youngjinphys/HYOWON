@@ -1,6 +1,12 @@
 # Changelog
 
-## 0.2.0: Stability and numerical changes
+## 0.2.1: Stability and numerical changes
+
+The number 0.2.0 was skipped: its tag was set on the sources of 0.1.2 by mistake
+and could not be moved. Anything downloaded as v0.2.0, also from Zenodo, is 0.1.2;
+its `hyowon --version` starts with `HYOWON 0.1.2`. A build of the public branch
+`latest` that reports 0.2.0 has the program sources and the `source_digest` of
+0.2.1.
 
 This release retains the flat matter plus Lambda background and the global
 KDK integrator. Results can change even with the same seed and FFT plans.
@@ -90,7 +96,7 @@ Regenerate ICs separately if the growth-rate change is part of the comparison.
   mesh planes along x, as a build with FFTW-MPI does; v0.1.2 shared them evenly.
   For some rank counts `R` the last ranks now hold no particle and add no speed,
   for example one of 5 ranks with `M = 8`.
-- A native snapshot whose particle datasets are not contiguous and fully written,
+- A native snapshot whose particle datasets are not contiguous and fully stored,
   for example a copy that was chunked or compressed after HYOWON wrote it, is
   refused; v0.1.2 read such a copy. A small crafted file could otherwise make
   `hyowon_analyze` allocate memory for particles that the file does not hold.
@@ -249,7 +255,7 @@ now reported before a run directory is created.
 
 ### Failures and outputs
 
-- MPI: report the rank on which a failure occurred and its cause, for example
+- MPI: report the cause of a failure, for most errors also the rank, for example
   `Read checkpoint rank shard failed on rank 1: Restart state identity does not
   match decoded payload`, and end the job at a failing MPI call. When one rank fails
   while the others are inside a collective call that needs it, it prints the

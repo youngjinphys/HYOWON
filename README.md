@@ -8,7 +8,7 @@ in a periodic box with a spatially flat matter–Λ background. It provides:
 - Cosmological kick–drift–kick evolution, HDF5 snapshots and checkpoint restart.
 - CPU/OpenMP execution, optional MPI/FFTW-MPI, and snapshot analysis.
 
-**Version 0.2.0** strengthens restart checks, reports MPI failures by rank and
+**Version 0.2.1** strengthens restart checks, reports the causes of MPI failures and
 changes growth interpolation and energy diagnostics. TreePM adds two compact
 softening kernels and the second moment of tree nodes. The analyzer can
 subtract the CIC Poisson term from an interlaced power spectrum.
@@ -222,5 +222,5 @@ What an earlier run wrote is replaced only by `hyowon_make_ic --overwrite`; see
 ## Citation
 
 Cite the version that made the calculation. [CITATION.cff](CITATION.cff) holds the
-citation data of this one; it has no DOI.
+citation data of this one, without a DOI.
 **The Paper 0 release baseline is [v0.1.0](https://github.com/youngjinphys/HYOWON/releases/tag/v0.1.0).**
