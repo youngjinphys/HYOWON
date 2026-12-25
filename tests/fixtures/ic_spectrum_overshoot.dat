@@ -1,0 +1,22 @@
+# Synthetic spectrum for a test of a limit; not cosmological data. The natural
+# spline through these four rows rises to 6e100, and the highest speed of the test
+# to 1.5e100 km/s.
+# k_unit=h/Mpc
+# power_unit=(Mpc/h)^3
+# redshift=0
+# species=cold_plus_baryon
+# gauge=synchronous
+# fidelity=precision_boltzmann
+# normalization=sigma8_z0
+# normalization_value=0.8
+# nonlinear=false
+# massive_neutrino_sum_eV=0
+# h=0.7
+# omega_m=0.3
+# omega_b=0.05
+# omega_lambda=0.7
+# n_s=1
+1e-4 1e-32
+1e-3 1e32
+1e2 1e32
+1e3 1e-32

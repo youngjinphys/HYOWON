@@ -5,18 +5,12 @@
 #
 # Inputs: SOURCE_DIR, TEMPLATE, OUTPUT, PROJECT_VERSION, HYOWON_RELEASE_STAGE;
 # GIT_EXECUTABLE is optional. The recorded commit/tree identify HEAD, not the
-# contents of uncommitted changes. State is clean, dirty, status_unavailable,
-# or unbound. This is a build-time observation, not an executable attestation.
-foreach(required SOURCE_DIR TEMPLATE OUTPUT PROJECT_VERSION HYOWON_RELEASE_STAGE)
-    if(NOT DEFINED ${required} OR "${${required}}" STREQUAL "")
-        message(FATAL_ERROR "capture_source_provenance.cmake: ${required} is required")
-    endif()
-endforeach()
+# contents of uncommitted changes; the digest covers those. State is clean,
+# dirty, status_unavailable, or unbound.
 
 set(HYOWON_SOURCE_COMMIT "unbound")
 set(HYOWON_SOURCE_TREE "unbound")
 set(HYOWON_SOURCE_STATE "unbound")
-set(HYOWON_SOURCE_CAPTURE_PHASE "build")
 
 if(DEFINED GIT_EXECUTABLE AND NOT "${GIT_EXECUTABLE}" STREQUAL ""
    AND EXISTS "${GIT_EXECUTABLE}" AND EXISTS "${SOURCE_DIR}/.git")
@@ -85,5 +79,24 @@ if(DEFINED GIT_EXECUTABLE AND NOT "${GIT_EXECUTABLE}" STREQUAL ""
         endif()
     endif()
 endif()
+
+# The digest of the program sources: SHA-256 over "name SHA-256" lines of the
+# files below app, include and src, sorted by name, without dot files, dot
+# directories and editor backups. Glob characters in the path must match
+# themselves.
+string(REGEX REPLACE "([][*?])" "[\\1]" source_glob "${SOURCE_DIR}")
+file(GLOB_RECURSE program_sources RELATIVE "${SOURCE_DIR}"
+    "${source_glob}/app/*" "${source_glob}/include/*" "${source_glob}/src/*")
+list(FILTER program_sources EXCLUDE REGEX "(^|/)\\.|~$")
+list(SORT program_sources)
+if(NOT program_sources)
+    message(FATAL_ERROR "capture_source_provenance.cmake: no program sources found")
+endif()
+set(HYOWON_SOURCE_DIGEST "")
+foreach(name IN LISTS program_sources)
+    file(SHA256 "${SOURCE_DIR}/${name}" digest)
+    string(APPEND HYOWON_SOURCE_DIGEST "${name} ${digest}\n")
+endforeach()
+string(SHA256 HYOWON_SOURCE_DIGEST "${HYOWON_SOURCE_DIGEST}")
 
 configure_file("${TEMPLATE}" "${OUTPUT}" @ONLY)

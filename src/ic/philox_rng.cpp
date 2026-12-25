@@ -1,11 +1,15 @@
-#include "cosmo_nbody/ic/philox_rng.hpp"
+#include "hyowon/ic/philox_rng.hpp"
 
+#include <array>
 #include <cmath>
 #include <numbers>
 
-namespace cosmo_nbody::ic::rng {
+namespace hyowon::ic::rng {
 
 namespace {
+
+using Counter4x32 = std::array<std::uint32_t, 4>;
+using Key2x32 = std::array<std::uint32_t, 2>;
 
 constexpr std::uint32_t PHILOX_M0 = 0xD2511F53U;
 constexpr std::uint32_t PHILOX_M1 = 0xCD9E8D57U;
@@ -36,8 +40,6 @@ core::Real open_uniform_from_words(
     return static_cast<core::Real>(bits) * TWO_POW_MINUS_53;
 }
 
-} // namespace
-
 Counter4x32 philox4x32_10(Counter4x32 counter, Key2x32 key) noexcept {
     for (unsigned int round = 0; round < 10; ++round) {
         const auto [hi0, lo0] = multiply_high_low(PHILOX_M0, counter[0]);
@@ -54,6 +56,8 @@ Counter4x32 philox4x32_10(Counter4x32 counter, Key2x32 key) noexcept {
     }
     return counter;
 }
+
+} // namespace
 
 std::pair<core::Real, core::Real> uniform_pair_open01(
     std::uint64_t key,
@@ -87,4 +91,4 @@ std::pair<core::Real, core::Real> normal_pair(
     return {radius * std::cos(theta), radius * std::sin(theta)};
 }
 
-} // namespace cosmo_nbody::ic::rng
+} // namespace hyowon::ic::rng

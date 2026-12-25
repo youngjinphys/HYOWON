@@ -1,204 +1,161 @@
-#include "cosmo_nbody/analysis/matter_power_spectrum.hpp"
+#include "hyowon/analysis/matter_power_spectrum.hpp"
 
-#include "cosmo_nbody/analysis/cic_spectral_window.hpp"
-#include "cosmo_nbody/analysis/spectral_numeric.hpp"
-#include "cosmo_nbody/mesh/mesh_geometry.hpp"
+#include "hyowon/analysis/fourier_density_field.hpp"
+#include "hyowon/analysis/spectral_numeric.hpp"
+#include "hyowon/mesh/cic_spectral_window.hpp"
+#include "hyowon/mesh/mesh_geometry.hpp"
 
 #include <algorithm>
 #include <cmath>
-#include <exception>
 #include <limits>
-#include <numbers>
 #include <stdexcept>
-#include <string>
-#include <utility>
 #include <vector>
 
-namespace cosmo_nbody {
+namespace hyowon {
 namespace analysis {
 namespace {
 
 struct PowerSpectrumAccumulator {
     long double k_sum{0.0L};
+    // A shell mean lies between the represented radii of its modes. Where
+    // long double is binary64, even (4k + k + k)/6 can round below k and put
+    // the six fundamental modes under the lower edge of their own shell.
+    core::Real k_minimum{std::numeric_limits<core::Real>::max()};
+    core::Real k_maximum{0.0};
     long double p_raw_sum{0.0L};
     long double p_corrected_sum{0.0L};
     long double cic_power_deconvolution_factor_sum{0.0L};
     std::size_t mode_count{0};
 };
 
-void checked_add_count(std::size_t& destination, std::size_t value) {
-    if (value > std::numeric_limits<std::size_t>::max() - destination) {
-        throw std::overflow_error("MatterPowerSpectrum mode count overflow");
-    }
-    destination += value;
-}
-
 } // namespace
 
-MatterPowerSpectrum::MatterPowerSpectrum(
-    PeriodicDomain domain,
+std::vector<PowerSpectrumBin> compute_pk(
+    core::Real box_size,
     int mesh_size,
-    config::MemoryPolicyParams memory_policy)
-    : domain_(std::move(domain)),
-      mesh_size_(mesh_size),
-      memory_policy_(std::move(memory_policy)) {
-    if (mesh_size_ < 2) {
-        throw std::invalid_argument(
-            "MatterPowerSpectrum mesh_size must be >= 2");
-    }
-}
-
-std::vector<PowerSpectrumBin> MatterPowerSpectrum::compute_pk(
     const core::ParticleStore& particles,
-    const PowerSpectrumOptions& options) const {
-    if (options.num_bins < 1) {
-        throw std::invalid_argument(
-            "MatterPowerSpectrum num_bins must be positive");
-    }
+    const PowerSpectrumOptions& options) {
+    const bool subtract_shot_noise = options.subtract_shot_noise;
+    const bool interlaced = options.interlaced;
 
-    const bool subtract_shot_noise = options.subtract_shot_noise.value();
-    const bool interlaced = options.interlaced.value();
-    const core::Real max_fraction = options.max_k_fraction_nyquist;
-    if (!std::isfinite(max_fraction)
-        || max_fraction <= 0.0 || max_fraction > 1.0) {
+    const core::Real L = box_size;
+    const core::Real max_radius = detail::nyquist_fraction_radius(
+        options.max_k_fraction_nyquist, mesh_size);
+    if (!(max_radius > 1.0)) {
         throw std::invalid_argument(
-            "MatterPowerSpectrum max_k_fraction_nyquist must be in (0,1]");
+            "--field-max-k-fraction-nyquist times half of --field-mesh must exceed 1");
     }
-    if (interlaced && subtract_shot_noise) {
-        throw std::invalid_argument(
-            "Interlaced shot-noise subtraction is disabled until the estimator uses an interlacing-matched alias model");
-    }
-
-    const FourierDensityField field = FourierDensityBuilder::build(
-        domain_, particles, mesh_size_, interlaced, memory_policy_);
-    const core::Real L = domain_.box_size();
-    const mesh::MeshGeometry geometry(
-        L, static_cast<std::size_t>(mesh_size_));
-
-    const core::Real k_nyquist =
-        std::numbers::pi * static_cast<core::Real>(mesh_size_) / L;
-    const core::Real k_max = max_fraction * k_nyquist;
-    const core::Real k_fundamental = 2.0 * std::numbers::pi / L;
-    if (!(k_max > k_fundamental)) {
-        throw std::invalid_argument(
-            "MatterPowerSpectrum requested range contains no nonzero shell");
-    }
+    // In units of the fundamental wavenumber: the shell of a mode does not
+    // depend on the box.
     const detail::PositiveLogBinGrid bin_grid(
-        k_fundamental, k_max, options.num_bins);
+        1.0, max_radius, options.num_bins);
 
-    const core::Real shot_noise = detail::scaled_box_volume_times(
-        L,
-        field.mass_square_fraction,
-        "MatterPowerSpectrum shot noise");
-    const core::Real dx = L / static_cast<core::Real>(mesh_size_);
-    const bool even_mesh = (mesh_size_ % 2) == 0;
+    const mesh::MeshGeometry geometry(
+        L, static_cast<std::size_t>(mesh_size));
+    mesh::FFTBackend fft(geometry);
+    const FourierDensityField field = FourierDensityBuilder::build(
+        particles, interlaced, fft);
+
+    const auto shot_noise = static_cast<core::Real>(
+        detail::box_volume_times(L, field.mass_square_fraction));
+    const bool even_mesh = (mesh_size % 2) == 0;
     const std::size_t grid_size = geometry.grid_size();
     const std::size_t nz_complex = grid_size / 2 + 1;
     const std::size_t bin_count = bin_grid.bin_count();
-    if (grid_size > std::numeric_limits<std::size_t>::max() / bin_count) {
-        throw std::overflow_error(
-            "MatterPowerSpectrum slab accumulator size overflows size_t");
-    }
 
     std::vector<PowerSpectrumAccumulator> slab_bins(grid_size * bin_count);
-    std::vector<std::exception_ptr> slab_exceptions(grid_size);
 
-#ifdef COSMO_NBODY_HAS_OPENMP
+#ifdef HYOWON_HAS_OPENMP
     #pragma omp parallel for schedule(static)
 #endif
     for (std::size_t ix = 0; ix < grid_size; ++ix) {
-        try {
-            PowerSpectrumAccumulator* local = slab_bins.data() + ix * bin_count;
-            const core::Real kx = geometry.k_component(ix);
-            const core::Real sx_arg = 0.5 * kx * dx;
-            const long double cic_x = detail::cic_window_axis_wide(kx, dx);
+        PowerSpectrumAccumulator* local = slab_bins.data() + ix * bin_count;
+        const long double ax = mesh::cic_half_angle(geometry.mode_number(ix), grid_size);
+        const core::Real sx_arg = static_cast<core::Real>(ax);
+        const long double cic_x = mesh::cic_window_axis(ax);
 
-            for (std::size_t iy = 0; iy < grid_size; ++iy) {
-                const core::Real ky = geometry.k_component(iy);
-                const core::Real sy_arg = 0.5 * ky * dx;
-                const long double cic_y = detail::cic_window_axis_wide(ky, dx);
+        for (std::size_t iy = 0; iy < grid_size; ++iy) {
+            const long double ay = mesh::cic_half_angle(geometry.mode_number(iy), grid_size);
+            const core::Real sy_arg = static_cast<core::Real>(ay);
+            const long double cic_y = mesh::cic_window_axis(ay);
 
-                for (std::size_t iz = 0; iz < nz_complex; ++iz) {
-                    const core::Real kz = geometry.k_component(iz);
-                    const core::Real sz_arg = 0.5 * kz * dx;
-                    const long double cic_z = detail::cic_window_axis_wide(kz, dx);
+            for (std::size_t iz = 0; iz < nz_complex; ++iz) {
+                const long double az = mesh::cic_half_angle(geometry.mode_number(iz), grid_size);
+                const core::Real sz_arg = static_cast<core::Real>(az);
+                const long double cic_z = mesh::cic_window_axis(az);
 
-                    const core::Real k_mag = detail::spectral_norm3(kx, ky, kz);
-                    if (!(k_mag > 0.0) || k_mag > k_max) continue;
+                const core::Real radius = detail::mode_radius(
+                    geometry.mode_number(ix), geometry.mode_number(iy),
+                    geometry.mode_number(iz));
+                const int bin_index = bin_grid.inclusive_bin_index(radius);
+                if (bin_index < 0) continue;
+                const core::Real k_mag = detail::wavenumber(radius, L);
 
-                    const std::size_t index =
-                        geometry.complex_index(ix, iy, iz);
-                    const core::Real p_raw =
-                        detail::scaled_box_volume_times_complex_norm_squared(
-                            L,
-                            field.modes[index],
-                            "MatterPowerSpectrum raw power");
+                const std::size_t index =
+                    geometry.complex_index(ix, iy, iz);
+                const auto p_raw = static_cast<core::Real>(
+                    detail::box_volume_times_norm(L, field.modes[index]));
 
-                    const long double window = cic_x * cic_y * cic_z;
-                    if (!std::isfinite(window) || window <= 0.0L
-                        || window > 1.0L) {
-                        throw std::overflow_error(
-                            "MatterPowerSpectrum CIC window escaped its exact range (0,1]");
+                const long double window = cic_x * cic_y * cic_z;
+                const auto deconvolution_factor =
+                    static_cast<core::Real>(1.0L / (window * window));
+
+                core::Real p_corrected = p_raw;
+                if (subtract_shot_noise) {
+                    // Poisson noise in a CIC field aliases as
+                    // sum_n W^2(k + 2 k_N n). Per axis, with x = k h / 2,
+                    //   S(x) = sum_n [sin x / (x + pi n)]^4
+                    //        = 1 - (2/3) sin^2 x.
+                    // The interlaced field averages two grids displaced by
+                    // h/2 on every axis, so image n carries the weight
+                    // [1 + (-1)^(nx+ny+nz)] / 2 and its noise is
+                    //   P_shot [prod_i S(x_i) + prod_i A(x_i)] / 2,
+                    //   P_shot = V sum(m^2) / (sum m)^2  (V/N for equal masses),
+                    //   A(x) = sum_n (-1)^n [sin x / (x + pi n)]^4
+                    //        = cos x (1 - sin^2 x / 6),
+                    // from sum_n (-1)^n / (x + pi n) = 1 / sin x
+                    // differentiated three times.
+                    const core::Real even_x = mesh::cic_poisson_alias_axis(ax);
+                    const core::Real even_y = mesh::cic_poisson_alias_axis(ay);
+                    const core::Real even_z = mesh::cic_poisson_alias_axis(az);
+                    core::Real aliased_shot_noise;
+                    if (interlaced) {
+                        const core::Real sin2_x = std::sin(sx_arg) * std::sin(sx_arg);
+                        const core::Real sin2_y = std::sin(sy_arg) * std::sin(sy_arg);
+                        const core::Real sin2_z = std::sin(sz_arg) * std::sin(sz_arg);
+                        const core::Real odd_images =
+                            std::cos(sx_arg) * (1.0 - sin2_x / 6.0)
+                            * std::cos(sy_arg) * (1.0 - sin2_y / 6.0)
+                            * std::cos(sz_arg) * (1.0 - sin2_z / 6.0);
+                        aliased_shot_noise = shot_noise
+                            * (0.5 * (even_x * even_y * even_z + odd_images));
+                    } else {
+                        // Single-grid shot noise is multiplied by one axis
+                        // factor after another.
+                        aliased_shot_noise =
+                            shot_noise * even_x * even_y * even_z;
                     }
-                    const long double window_power = window * window;
-                    const long double deconvolution_factor_wide =
-                        1.0L / window_power;
-                    if (!std::isfinite(deconvolution_factor_wide)
-                        || deconvolution_factor_wide < 1.0L) {
-                        throw std::overflow_error(
-                            "MatterPowerSpectrum CIC power deconvolution factor is invalid");
-                    }
-                    const core::Real deconvolution_factor =
-                        detail::checked_real_result(
-                            deconvolution_factor_wide,
-                            "MatterPowerSpectrum CIC power deconvolution factor");
-
-                    const core::Real sin2_x = std::sin(sx_arg) * std::sin(sx_arg);
-                    const core::Real sin2_y = std::sin(sy_arg) * std::sin(sy_arg);
-                    const core::Real sin2_z = std::sin(sz_arg) * std::sin(sz_arg);
-                    const core::Real aliased_shot_noise = shot_noise
-                        * (1.0 - 2.0 / 3.0 * sin2_x)
-                        * (1.0 - 2.0 / 3.0 * sin2_y)
-                        * (1.0 - 2.0 / 3.0 * sin2_z);
-
-                    core::Real p_corrected = p_raw;
-                    if (subtract_shot_noise) {
-                        p_corrected =
-                            detail::scaled_box_volume_times_complex_norm_squared_minus(
-                                L,
-                                field.modes[index],
-                                aliased_shot_noise,
-                                "MatterPowerSpectrum shot-noise-subtracted power");
-                    }
-                    p_corrected *= deconvolution_factor;
-                    if (!std::isfinite(p_corrected)) {
-                        throw std::overflow_error(
-                            "MatterPowerSpectrum corrected power is not finite");
-                    }
-
-                    const std::size_t multiplicity =
-                        (iz == 0 || (even_mesh && iz == grid_size / 2)) ? 1U : 2U;
-                    const int bin_index = bin_grid.inclusive_bin_index(k_mag);
-                    if (bin_index < 0) continue;
-
-                    auto& bin = local[static_cast<std::size_t>(bin_index)];
-                    const long double mult = static_cast<long double>(multiplicity);
-                    bin.k_sum += static_cast<long double>(k_mag) * mult;
-                    bin.p_raw_sum += static_cast<long double>(p_raw) * mult;
-                    bin.p_corrected_sum +=
-                        static_cast<long double>(p_corrected) * mult;
-                    bin.cic_power_deconvolution_factor_sum +=
-                        static_cast<long double>(deconvolution_factor) * mult;
-                    bin.mode_count += multiplicity;
+                    p_corrected = static_cast<core::Real>(
+                        detail::box_volume_times_norm(L, field.modes[index])
+                        - aliased_shot_noise);
                 }
-            }
-        } catch (...) {
-            slab_exceptions[ix] = std::current_exception();
-        }
-    }
+                p_corrected *= deconvolution_factor;
 
-    for (const auto& exception : slab_exceptions) {
-        if (exception) std::rethrow_exception(exception);
+                const std::size_t multiplicity =
+                    (iz == 0 || (even_mesh && iz == grid_size / 2)) ? 1U : 2U;
+                auto& bin = local[static_cast<std::size_t>(bin_index)];
+                const long double mult = static_cast<long double>(multiplicity);
+                bin.k_sum += static_cast<long double>(k_mag) * mult;
+                bin.k_minimum = std::min(bin.k_minimum, k_mag);
+                bin.k_maximum = std::max(bin.k_maximum, k_mag);
+                bin.p_raw_sum += static_cast<long double>(p_raw) * mult;
+                bin.p_corrected_sum +=
+                    static_cast<long double>(p_corrected) * mult;
+                bin.cic_power_deconvolution_factor_sum +=
+                    static_cast<long double>(deconvolution_factor) * mult;
+                bin.mode_count += multiplicity;
+            }
+        }
     }
 
     std::vector<PowerSpectrumAccumulator> totals(bin_count);
@@ -207,39 +164,45 @@ std::vector<PowerSpectrumBin> MatterPowerSpectrum::compute_pk(
             slab_bins.data() + ix * bin_count;
         for (std::size_t bin_index = 0; bin_index < bin_count; ++bin_index) {
             totals[bin_index].k_sum += local[bin_index].k_sum;
+            totals[bin_index].k_minimum = std::min(
+                totals[bin_index].k_minimum, local[bin_index].k_minimum);
+            totals[bin_index].k_maximum = std::max(
+                totals[bin_index].k_maximum, local[bin_index].k_maximum);
             totals[bin_index].p_raw_sum += local[bin_index].p_raw_sum;
             totals[bin_index].p_corrected_sum +=
                 local[bin_index].p_corrected_sum;
             totals[bin_index].cic_power_deconvolution_factor_sum +=
                 local[bin_index].cic_power_deconvolution_factor_sum;
-            checked_add_count(
-                totals[bin_index].mode_count, local[bin_index].mode_count);
+            totals[bin_index].mode_count += local[bin_index].mode_count;
         }
     }
 
     std::vector<PowerSpectrumBin> bins(bin_count);
     for (std::size_t bin_index = 0; bin_index < bin_count; ++bin_index) {
-        bins[bin_index].k_low = bin_grid.edge(bin_index);
-        bins[bin_index].k_high = bin_grid.edge(bin_index + 1U);
+        bins[bin_index].k_low =
+            detail::wavenumber(bin_grid.edge(bin_index), L);
+        bins[bin_index].k_high =
+            detail::wavenumber(bin_grid.edge(bin_index + 1U), L);
         bins[bin_index].shot_noise_reference = shot_noise;
 
         const auto& total = totals[bin_index];
         if (total.mode_count == 0) continue;
         const long double count = static_cast<long double>(total.mode_count);
-        bins[bin_index].k_mean = detail::checked_real_result(
-            total.k_sum / count, "MatterPowerSpectrum mean wavenumber");
-        bins[bin_index].p_raw = detail::checked_real_result(
-            total.p_raw_sum / count, "MatterPowerSpectrum raw power");
-        bins[bin_index].p_corrected = detail::checked_real_result(
-            total.p_corrected_sum / count, "MatterPowerSpectrum corrected power");
+        bins[bin_index].k_mean = std::clamp(
+            static_cast<core::Real>(total.k_sum / count),
+            total.k_minimum,
+            total.k_maximum);
+        bins[bin_index].p_raw =
+            static_cast<core::Real>(total.p_raw_sum / count);
+        bins[bin_index].p_corrected =
+            static_cast<core::Real>(total.p_corrected_sum / count);
         bins[bin_index].mean_cic_power_deconvolution_factor =
-            detail::checked_real_result(
-                total.cic_power_deconvolution_factor_sum / count,
-                "MatterPowerSpectrum mean CIC power deconvolution factor");
+            static_cast<core::Real>(
+                total.cic_power_deconvolution_factor_sum / count);
         bins[bin_index].mode_count = total.mode_count;
     }
     return bins;
 }
 
 } // namespace analysis
-} // namespace cosmo_nbody
+} // namespace hyowon

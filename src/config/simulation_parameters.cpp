@@ -1,25 +1,20 @@
-#include "cosmo_nbody/config/simulation_parameters.hpp"
-#include "cosmo_nbody/cosmology/flat_matter_lambda.hpp"
-#include "cosmo_nbody/cosmology/units.hpp"
-#include "cosmo_nbody/ic/particle_lattice_bandlimit.hpp"
-#include "cosmo_nbody/io/content_hash.hpp"
-#include "cosmo_nbody/math/scaled_positive_product.hpp"
-#include "cosmo_nbody/time/time_stepper.hpp"
+#include "hyowon/config/simulation_parameters.hpp"
+#include "hyowon/cosmology/flat_matter_lambda.hpp"
+#include "hyowon/cosmology/units.hpp"
+#include "hyowon/ic/particle_lattice_bandlimit.hpp"
+#include "hyowon/io/content_hash.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cctype>
 #include <cmath>
-#include <cstddef>
-#include <filesystem>
 #include <limits>
 #include <numbers>
-#include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
-namespace cosmo_nbody {
+namespace hyowon {
 namespace config {
 
 namespace {
@@ -41,12 +36,11 @@ std::string_view scratch_mode_name(ScratchMode mode) noexcept {
     return "unknown";
 }
 
-ScratchMode parse_scratch_mode(std::string value) {
+std::optional<ScratchMode> parse_scratch_mode(std::string value) {
     value = lower_ascii(std::move(value));
     if (value == "memory") return ScratchMode::Memory;
     if (value == "disk") return ScratchMode::Disk;
-    throw std::invalid_argument(
-        "scratch mode must be memory or disk");
+    return std::nullopt;
 }
 
 SimulationParameters::SimulationParameters(
@@ -63,47 +57,18 @@ SimulationParameters::SimulationParameters(
       time(std::move(t)), ic(std::move(i)), output(std::move(o)),
       validation(std::move(v)), runtime(std::move(r)),
       memory_policy(std::move(m)) {
-    derive_ic_input_hashes();
+    if (ic.mode == "generate") {
+        ic.power_spectrum_table = std::make_shared<const std::string>(
+            io::read_regular_file(ic.power_spectrum_file, "ic.power_spectrum_file"));
+        ic.power_spectrum_sha256 = io::sha256_text(*ic.power_spectrum_table);
+    }
     validate_and_derive();
 }
 
-std::string SimulationParameters::ascii_lower(std::string value) {
-    return lower_ascii(std::move(value));
-}
-
-void SimulationParameters::require_finite_positive(
-    core::Real value,
-    const char* label) {
-    if (!std::isfinite(value) || value <= 0.0) {
-        throw std::overflow_error(
-            std::string("Derived simulation quantity is not finite and positive: ")
-            + label);
-    }
-}
-
-void SimulationParameters::derive_ic_input_hashes() {
-    ic.power_spectrum_sha256.clear();
-    ic.snapshot_sha256.clear();
-    if (ic.mode != "generate" || ic.power_spectrum_file.empty()) return;
-
-    std::error_code ec;
-    const std::filesystem::path path(ic.power_spectrum_file);
-    const bool regular = std::filesystem::is_regular_file(path, ec);
-    if (ec || !regular) {
-        return;
-    }
-    ic.power_spectrum_sha256 = io::sha256_file(path);
-}
-
 void SimulationParameters::validate_cosmology() {
-    if (!std::isfinite(cosmo.h) || !std::isfinite(cosmo.omega_m)
-        || !std::isfinite(cosmo.omega_lambda) || !std::isfinite(cosmo.omega_b)
-        || !std::isfinite(cosmo.sigma8) || !std::isfinite(cosmo.n_s)) {
-        throw std::invalid_argument("Cosmology parameters must be finite");
-    }
-    if (cosmo.h <= 0.0 || cosmo.omega_m <= 0.0 || cosmo.omega_lambda < 0.0) {
+    if (cosmo.h <= 0.0 || cosmo.omega_m < minimum_omega_m || cosmo.omega_lambda < 0.0) {
         throw std::invalid_argument(
-            "h and omega_m must be positive; omega_lambda must be non-negative");
+            "h must be positive, omega_m at least 1e-9 and omega_lambda non-negative");
     }
     if (cosmo.omega_b < 0.0 || cosmo.omega_b > cosmo.omega_m) {
         throw std::invalid_argument("omega_b must lie in [0, omega_m]");
@@ -120,140 +85,102 @@ void SimulationParameters::validate_cosmology() {
 }
 
 void SimulationParameters::resolve_and_validate_resolution() {
-    if (!std::isfinite(box.L) || box.L <= 0.0) {
-        throw std::invalid_argument("Box size must be finite and positive");
+    if (!(box.L >= minimum_box_size && box.L <= maximum_box_size)) {
+        throw std::invalid_argument(
+            "box.comoving_size_Mpc_h must lie between 1e-9 and 1e9 Mpc/h");
     }
     if (box.N == 0 || box.N_mesh == 0) {
         throw std::invalid_argument("Particle and mesh dimensions must be positive");
     }
-    const auto max_uint64 = std::numeric_limits<std::uint64_t>::max();
-    if (box.N > max_uint64 / box.N) {
-        throw std::overflow_error(
-            "Configured particle population N^3 overflows uint64_t");
+    // On a periodic mesh of one or two nodes every mode is the zero or the
+    // Nyquist mode, so the centred-difference and the real spectral gradient
+    // vanish: pure PM would evolve without gravity and TreePM with its
+    // short-range part only.
+    if (box.N_mesh < 3) {
+        throw std::invalid_argument(
+            "box.pm_mesh_per_dimension must be at least 3: a periodic mesh of "
+            "one or two nodes has no non-zero gradient mode, so the PM force "
+            "vanishes identically");
     }
-    const std::uint64_t particle_plane = box.N * box.N;
-    if (particle_plane > max_uint64 / box.N) {
-        throw std::overflow_error(
-            "Configured particle population N^3 overflows uint64_t");
-    }
-    derived_num_particles = particle_plane * box.N;
-    if (derived_num_particles > static_cast<std::uint64_t>(
-            std::numeric_limits<unsigned int>::max())) {
+    if (box.N > std::numeric_limits<std::uint32_t>::max() / box.N / box.N) {
         throw std::overflow_error(
             "Configured particle population N^3 exceeds the uint32 count range of the mandatory native snapshot format");
     }
-    if constexpr (sizeof(std::size_t) < sizeof(std::uint64_t)) {
-        if (derived_num_particles > static_cast<std::uint64_t>(
-                std::numeric_limits<std::size_t>::max())) {
-            throw std::overflow_error(
-                "Configured particle population N^3 does not fit size_t");
-        }
-    }
+    derived_num_particles = box.N * box.N * box.N;
 
     if (ic.mode == "generate") {
-        if (!ic.mesh_per_dimension.specified()) {
-            throw std::invalid_argument(
-                "Generated IC configuration requires an explicit mesh_per_dimension coordinate; zero explicitly selects the automatic mesh policy");
-        }
-        const std::uint64_t requested_ic_mesh = ic.mesh_per_dimension.value();
-        if (requested_ic_mesh != 0) {
-            derived_ic_mesh = requested_ic_mesh;
-        } else if (ic.lpt_order == 2) {
-            const std::uint64_t effective_max_mode =
-                ic.max_mode_per_axis.value_or((box.N - 1) / 2);
-            if (cosmo_nbody::ic::projected_2lpt_source_mesh_is_alias_free(
-                    box.N, effective_max_mode)) {
-                derived_ic_mesh = box.N;
-            } else {
-                if (box.N > std::numeric_limits<std::uint64_t>::max() / 2) {
-                    throw std::overflow_error(
-                        "Automatic de-aliased 2LPT IC mesh dimension overflows uint64_t");
-                }
-                derived_ic_mesh = 2 * box.N;
-            }
+        if (ic.mesh_per_dimension != 0) {
+            derived_ic_mesh = ic.mesh_per_dimension;
+        } else if (ic.lpt_order == 2
+                   && !hyowon::ic::projected_2lpt_source_mesh_is_alias_free(
+                       box.N, ic_effective_max_mode_per_axis())) {
+            derived_ic_mesh = 2 * box.N;
         } else {
             derived_ic_mesh = box.N;
         }
-    } else if (ic.mode == "snapshot") {
-        derived_ic_mesh = 0;
-    } else {
+    } else if (ic.mode != "snapshot") {
         throw std::invalid_argument("ic.mode must be 'generate' or 'snapshot'");
     }
 
-    if (ic.mode == "generate" && derived_ic_mesh == 0) {
-        throw std::invalid_argument("Generated IC mesh dimension must be positive");
-    }
     const auto max_int_dimension = static_cast<std::uint64_t>(
         std::numeric_limits<int>::max());
-    if (box.N > max_int_dimension || box.N_mesh > max_int_dimension
-        || derived_ic_mesh > max_int_dimension) {
+    if (box.N_mesh > max_int_dimension || derived_ic_mesh > max_int_dimension) {
         throw std::overflow_error(
             "Particle, evolution mesh, and IC mesh dimensions must fit the int-based FFT and mesh APIs");
-    }
-    if constexpr (sizeof(std::size_t) < sizeof(std::uint64_t)) {
-        const auto max_size = static_cast<std::uint64_t>(
-            std::numeric_limits<std::size_t>::max());
-        if (box.N > max_size || box.N_mesh > max_size
-            || derived_ic_mesh > max_size) {
-            throw std::overflow_error(
-                "Particle, evolution mesh, or IC mesh dimension does not fit size_t");
-        }
     }
 }
 
 void SimulationParameters::validate_time() const {
-    if (!std::isfinite(time.z_start) || !std::isfinite(time.z_final)
-        || !std::isfinite(time.delta_ln_a)) {
-        throw std::invalid_argument("Time parameters must be finite");
-    }
-    if (time.z_start <= -1.0 || time.z_final <= -1.0) {
-        throw std::invalid_argument(
-            "Redshifts must satisfy z > -1 so scale factor remains positive");
+    if (time.z_start > maximum_redshift) {
+        throw std::invalid_argument("time.start_redshift must not exceed 1e9");
     }
     if (time.z_final < 0.0) {
         throw std::invalid_argument(
-            "Future-time evolution (z_final < 0, a_final > 1) is outside the maintained simulation scope");
+            "time.final_redshift must not be negative: a run ends at a = 1 at the latest");
     }
     if (time.z_start <= time.z_final) {
-        throw std::invalid_argument("z_start must be greater than z_final");
+        throw std::invalid_argument("time.start_redshift must be greater than time.final_redshift");
     }
     if (time.delta_ln_a <= 0.0) {
-        throw std::invalid_argument("delta_ln_a must be positive");
+        throw std::invalid_argument("time.delta_ln_a must be positive");
     }
     if (time.step_policy != "global") {
-        throw std::invalid_argument(
-            "Only 'global' step_policy is supported by the maintained integrator");
+        throw std::invalid_argument("time.step_policy must be \"global\"");
     }
 }
 
 void SimulationParameters::validate_gravity() {
     if (gravity.solver == "PM") {
-        if (!gravity.deconvolve_cic.specified()) {
-            throw std::invalid_argument(
-                "Pure PM configuration requires an explicit deconvolve_cic force-method choice");
-        }
         derived_solver_kind = SolverKind::PM;
         gravity.eps = 0.0;
+        gravity.softening_kernel = gravity::SofteningKernel::Plummer;
         gravity.theta = 0.0;
+        gravity.tree_multipole = gravity::TreeMultipole::Monopole;
         gravity.split_scale_cells = 0.0;
         gravity.cutoff_multiplier = 0.0;
     } else if (gravity.solver == "TreePM") {
         derived_solver_kind = SolverKind::TreePM;
-        if (!std::isfinite(gravity.eps) || gravity.eps <= 0.0) {
+        if (!(gravity.eps >= 1e-9 * box.L && gravity.eps <= box.L)) {
             throw std::invalid_argument(
-                "TreePM softening_comoving_Mpc_h must be finite and positive");
+                "TreePM softening_comoving_Mpc_h must be at least 1e-9 of the box and "
+                "not larger than the box");
         }
-        gravity.deconvolve_cic = true;
-        if (!std::isfinite(gravity.theta) || gravity.theta < 0.0) {
-            throw std::invalid_argument("theta must be finite and non-negative");
+        // The kernel changes the force at every separation the softening reaches,
+        // so no value is assumed.
+        if (!gravity.softening_kernel.has_value()) {
+            throw std::invalid_argument(
+                "solver = \"TreePM\" requires gravity.softening_kernel: \"wendland_c2\" "
+                "(recommended), \"cubic_spline\" or \"plummer\". To repeat or restart a run "
+                "of v0.1.2, set it to \"plummer\" and gravity.tree_multipole to \"monopole\"");
         }
-        if (!std::isfinite(gravity.split_scale_cells)
-            || gravity.split_scale_cells <= 0.0) {
-            throw std::invalid_argument("split_scale_cells must be finite and positive");
+        if (gravity.theta < 0.0) {
+            throw std::invalid_argument("gravity.theta must not be negative");
         }
-        if (!std::isfinite(gravity.cutoff_multiplier)
-            || gravity.cutoff_multiplier <= 0.0) {
-            throw std::invalid_argument("cutoff_multiplier must be finite and positive");
+        if (gravity.split_scale_cells <= 0.0) {
+            throw std::invalid_argument("gravity.split_scale_cells must be positive");
+        }
+        if (gravity.cutoff_multiplier <= 0.0) {
+            throw std::invalid_argument("gravity.cutoff_multiplier must be positive");
         }
     } else {
         throw std::invalid_argument(
@@ -261,105 +188,71 @@ void SimulationParameters::validate_gravity() {
     }
 }
 
-void SimulationParameters::validate_initial_conditions() {
-    if (ic.mode != "generate" && ic.mode != "snapshot") {
-        throw std::invalid_argument("ic.mode must be 'generate' or 'snapshot'");
+void SimulationParameters::validate_initial_conditions() const {
+    if (ic.mode != "generate") return;
+    // The power-spectrum table states its normalization as sigma8.
+    if (!(cosmo.sigma8 >= 1e-9 && cosmo.sigma8 <= 1e9)) {
+        throw std::invalid_argument(
+            "Generated initial conditions require cosmology.sigma8 between 1e-9 and 1e9");
     }
-
-    if (ic.mode == "generate") {
-        if (!ic.seed.specified()) {
-            throw std::invalid_argument(
-                "Generated IC configuration requires an explicit seed; seed zero is valid and must be selected explicitly");
-        }
-        if (!ic.mesh_per_dimension.specified()) {
-            throw std::invalid_argument(
-                "Generated IC configuration requires explicit mesh_per_dimension");
-        }
-        derived_ic_seed = ic.seed.value();
-        if (ic.max_mode_per_axis.has_value()
-            && (*ic.max_mode_per_axis == 0
-                || *ic.max_mode_per_axis > (box.N - 1) / 2)) {
-            throw std::invalid_argument(
-                "ic.max_mode_per_axis must be positive and satisfy 2*K < particles_per_dimension");
-        }
-        const std::uint64_t effective_max_mode =
-            ic_effective_max_mode_per_axis();
-        if (effective_max_mode == 0) {
-            throw std::invalid_argument(
-                "Generated IC particle lattice must admit at least one nonzero Fourier mode");
-        }
-        if (ic.lpt_order != 1 && ic.lpt_order != 2) {
-            throw std::invalid_argument("ic.lpt_order must be 1 or 2");
-        }
-        if (ic.power_spectrum_file.empty()) {
-            throw std::invalid_argument(
-                "ic.power_spectrum_file is required when ic.mode = 'generate'");
-        }
-        if (!std::isfinite(ic.power_spectrum_redshift)
-            || ic.power_spectrum_redshift <= -1.0) {
-            throw std::invalid_argument("power_spectrum_redshift must be finite and > -1");
-        }
-        if (ic.power_spectrum_fidelity != "precision_boltzmann") {
-            throw std::invalid_argument(
-                "Generated cosmological ICs require ic.power_spectrum_fidelity="
-                "precision_boltzmann and an externally produced linear spectrum; "
-                "changing a fidelity label does not validate the input data");
-        }
-        if (derived_ic_mesh % box.N != 0) {
-            throw std::invalid_argument(
-                "Generated IC mesh must be an integer multiple of particles_per_dimension");
-        }
-        if (ic.lpt_order == 2
-            && !cosmo_nbody::ic::projected_2lpt_source_mesh_is_alias_free(
-                derived_ic_mesh, effective_max_mode)) {
-            throw std::invalid_argument(
-                "Generated projected 2LPT IC mesh must satisfy M > 3*K so quadratic alias images cannot contaminate the retained |m_i|<=K source band");
-        }
-        if (ic.amplitude_mode != "gaussian" && ic.amplitude_mode != "fixed") {
-            throw std::invalid_argument("ic.amplitude_mode must be 'gaussian' or 'fixed'");
-        }
-        if (ic.phase_pairing != "independent"
-            && ic.phase_pairing != "pair_a"
-            && ic.phase_pairing != "pair_b") {
-            throw std::invalid_argument(
-                "ic.phase_pairing must be 'independent', 'pair_a', or 'pair_b'");
-        }
-        if (!ic.snapshot_file.empty() || !ic.expected_snapshot_sha256.empty()) {
-            throw std::invalid_argument(
-                "Generated IC configuration cannot carry external snapshot input coordinates");
-        }
-    } else {
-        derived_ic_seed = 0;
-        if (ic.snapshot_file.empty()) {
-            throw std::invalid_argument(
-                "ic.snapshot_file is required when ic.mode = 'snapshot'");
-        }
-        if (ic.seed.specified() || ic.mesh_per_dimension.specified()
-            || ic.max_mode_per_axis.has_value()
-            || ic.lpt_order != 0
-            || !ic.power_spectrum_file.empty()
-            || std::isfinite(ic.power_spectrum_redshift)
-            || !ic.power_spectrum_fidelity.empty()
-            || !ic.amplitude_mode.empty()
-            || !ic.phase_pairing.empty()) {
-            throw std::invalid_argument(
-                "Snapshot IC configuration cannot carry generated-IC scientific coordinates");
-        }
-        // Canonicalize inactive generated-IC fields only after snapshot-mode
-        // admission rejects every generated-IC coordinate.
-        ic.seed = std::uint64_t{0};
-        ic.mesh_per_dimension = std::uint64_t{0};
+    if (ic.max_mode_per_axis.has_value()
+        && (*ic.max_mode_per_axis == 0
+            || *ic.max_mode_per_axis > (box.N - 1) / 2)) {
+        throw std::invalid_argument(
+            "ic.max_mode_per_axis must be positive and satisfy 2*K < particles_per_dimension");
+    }
+    const std::uint64_t effective_max_mode =
+        ic_effective_max_mode_per_axis();
+    if (effective_max_mode == 0) {
+        throw std::invalid_argument(
+            "Generated IC particle lattice must admit at least one nonzero Fourier mode");
+    }
+    if (ic.lpt_order != 1 && ic.lpt_order != 2) {
+        throw std::invalid_argument("ic.lpt_order must be 1 or 2");
+    }
+    // The growth table ends at a = 1.
+    if (!(ic.power_spectrum_redshift >= 0.0 && ic.power_spectrum_redshift <= maximum_redshift)) {
+        throw std::invalid_argument("ic.power_spectrum_redshift must lie between 0 and 1e9");
+    }
+    if (ic.power_spectrum_fidelity != "precision_boltzmann") {
+        throw std::invalid_argument(
+            "Generated cosmological ICs require ic.power_spectrum_fidelity="
+            "precision_boltzmann and an externally produced linear spectrum");
+    }
+    if (derived_ic_mesh % box.N != 0) {
+        throw std::invalid_argument(
+            "Generated IC mesh must be an integer multiple of particles_per_dimension");
+    }
+    if (ic.lpt_order == 2
+        && !hyowon::ic::projected_2lpt_source_mesh_is_alias_free(
+            derived_ic_mesh, effective_max_mode)) {
+        throw std::invalid_argument(
+            "Generated projected 2LPT IC mesh must satisfy M > 3*K so quadratic alias images cannot contaminate the retained |m_i|<=K source band");
+    }
+    if (ic.amplitude_mode != "gaussian" && ic.amplitude_mode != "fixed") {
+        throw std::invalid_argument("ic.amplitude_mode must be 'gaussian' or 'fixed'");
+    }
+    if (ic.phase_pairing != "independent"
+        && ic.phase_pairing != "pair_a"
+        && ic.phase_pairing != "pair_b") {
+        throw std::invalid_argument(
+            "ic.phase_pairing must be 'independent', 'pair_a', or 'pair_b'");
     }
 }
 
 void SimulationParameters::normalize_and_validate_output() {
     const core::Real a_start = 1.0 / (1.0 + time.z_start);
     const core::Real a_final = 1.0 / (1.0 + time.z_final);
-    require_finite_positive(a_start, "a_start");
-    require_finite_positive(a_final, "a_final");
+    // Two distinct redshifts can round to one binary64 scale factor; a run
+    // has to execute at least one step.
+    if (!(a_start < a_final)) {
+        throw std::invalid_argument(
+            "start_redshift and final_redshift must give distinct increasing "
+            "scale factors");
+    }
     core::Real previous = a_start;
     for (const core::Real target : output.snapshot_scale_factors) {
-        if (!std::isfinite(target) || target <= a_start || target > a_final) {
+        if (target <= a_start || target > a_final) {
             throw std::invalid_argument(
                 "snapshot_scale_factors must lie strictly after a_start and at or before a_final");
         }
@@ -368,12 +261,8 @@ void SimulationParameters::normalize_and_validate_output() {
         }
         previous = target;
     }
-    if (output.formats.size() != 1) {
-        throw std::invalid_argument(
-            "Exactly one output format is supported by the maintained writer");
-    }
-    output.formats.front() = ascii_lower(output.formats.front());
-    if (output.formats.front() != "hdf5") {
+    output.format = lower_ascii(output.format);
+    if (output.format != "hdf5") {
         throw std::invalid_argument("Only output format 'hdf5' is implemented");
     }
     if (output.root_directory.empty()) {
@@ -382,71 +271,36 @@ void SimulationParameters::normalize_and_validate_output() {
     if (output.snapshot_batch_particles == 0) {
         throw std::invalid_argument("output.snapshot_batch_particles must be >= 1");
     }
-    try {
-        (void)time::TimeStepper::planned_boundary_storage_bytes(
-            a_start,
-            a_final,
-            time.delta_ln_a,
-            output.snapshot_scale_factors);
-    } catch (const std::exception& error) {
-        throw std::invalid_argument(
-            std::string(
-                "TimeStepper boundary table is not representable at the "
-                "requested delta_ln_a: ")
-            + error.what());
+    if (validation.cadence_steps == 0) {
+        throw std::invalid_argument("diagnostics.cadence_steps must be >= 1");
     }
-}
-
-void SimulationParameters::normalize_runtime() {
 }
 
 void SimulationParameters::derive_physical_scales() {
     derived_d_mean = box.L / static_cast<core::Real>(box.N);
-    require_finite_positive(derived_d_mean, "d_mean");
-    const std::array<core::Real, 5> particle_mass_factors{
-        cosmology::units::rho_crit0,
-        cosmo.omega_m,
-        derived_d_mean,
-        derived_d_mean,
-        derived_d_mean};
-    derived_m_p = math::scaled_positive_product_quotient(
-        particle_mass_factors,
-        std::span<const core::Real>{},
-        "particle mass");
-    require_finite_positive(derived_m_p, "particle_mass");
+    derived_m_p = cosmology::units::particle_mass(cosmo.omega_m, box.L, box.N);
 
     if (derived_solver_kind == SolverKind::TreePM) {
-        derived_eps = gravity.eps;
-        require_finite_positive(derived_eps, "softening");
-        const core::Real dx = box.L / static_cast<core::Real>(box.N_mesh);
-        require_finite_positive(dx, "mesh_cell_size");
-        if (gravity.split_scale_cells
-            > std::numeric_limits<core::Real>::max() / dx) {
-            throw std::overflow_error(
-                "TreePM split scale (split_scale_cells * dx) overflows");
-        }
-        derived_r_s = gravity.split_scale_cells * dx;
-        require_finite_positive(derived_r_s, "r_s");
-        if (derived_r_s
-            > std::numeric_limits<core::Real>::max()
-                / gravity.cutoff_multiplier) {
-            throw std::overflow_error(
-                "TreePM short-range cutoff (cutoff_multiplier * r_s) overflows");
+        derived_r_s = gravity.split_scale_cells * (box.L / static_cast<core::Real>(box.N_mesh));
+        if (!(derived_r_s >= 1e-9 * box.L)) {
+            throw std::invalid_argument(
+                "TreePM requires a split scale of at least 1e-9 of the box");
         }
         derived_r_cut = gravity.cutoff_multiplier * derived_r_s;
-        require_finite_positive(derived_r_cut, "r_cut");
+        if (const auto factor = gravity::softening_kernel_support_over_eps(softening_kernel());
+            factor && !(*factor * static_cast<long double>(gravity.eps) < derived_r_cut)) {
+            std::ostringstream message;
+            message << "TreePM requires the entire softening support (" << *factor
+                    << " times softening_comoving_Mpc_h) to fit inside r_cut";
+            throw std::invalid_argument(message.str());
+        }
         if (!(derived_r_cut < 0.5 * box.L)) {
             throw std::invalid_argument(
                 "TreePM requires r_cut < L/2 so the minimum-image short-range neighborhood is unambiguous");
         }
-    } else {
-        derived_eps = 0.0;
-        derived_r_s = 0.0;
-        derived_r_cut = 0.0;
     }
 
     derived_k_Nyq = std::numbers::pi * static_cast<core::Real>(box.N) / box.L;
-    require_finite_positive(derived_k_Nyq, "k_Nyq");
 }
 
 void SimulationParameters::validate_and_derive() {
@@ -456,9 +310,8 @@ void SimulationParameters::validate_and_derive() {
     validate_gravity();
     validate_initial_conditions();
     normalize_and_validate_output();
-    normalize_runtime();
     derive_physical_scales();
 }
 
 } // namespace config
-} // namespace cosmo_nbody
+} // namespace hyowon

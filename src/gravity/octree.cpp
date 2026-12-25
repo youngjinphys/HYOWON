@@ -1,59 +1,32 @@
-#include "cosmo_nbody/gravity/octree.hpp"
+#include "hyowon/gravity/octree.hpp"
+#include "hyowon/gravity/octree_axis_enclosure.hpp"
 
-#include "cosmo_nbody/math/exact_positive_sum.hpp"
-#include "cosmo_nbody/math/range_safe_weighted_mean.hpp"
+#include "hyowon/math/exact_positive_sum.hpp"
+#include "hyowon/math/range_safe_weighted_mean.hpp"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <numeric>
 #include <span>
 #include <stdexcept>
-#include <string>
-#include <string_view>
 
-namespace cosmo_nbody {
+namespace hyowon {
 namespace gravity {
 
 namespace {
 
-bool finite_vec3(const core::Vec3& value) noexcept {
-    return std::isfinite(value.x)
-        && std::isfinite(value.y)
-        && std::isfinite(value.z);
-}
-
-core::Real representable_real(long double value, const char* label) {
-    const long double maximum = static_cast<long double>(
-        std::numeric_limits<core::Real>::max());
-    if (!std::isfinite(value) || std::abs(value) > maximum) {
-        throw std::overflow_error(
-            std::string("Octree ") + label
-            + " is not representable in core::Real");
-    }
-    return static_cast<core::Real>(value);
-}
-
 core::Real outward_enclosing_side(
     long double required_half,
-    core::Real nominal_side,
-    const char* label) {
-    if (!std::isfinite(required_half) || required_half < 0.0L) {
-        throw std::overflow_error(
-            std::string("Octree ") + label
-            + " half-width is not finite and non-negative");
-    }
+    core::Real nominal_side) {
     const long double required_side = 2.0L * required_half;
-    core::Real enclosing = representable_real(required_side, label);
+    core::Real enclosing = static_cast<core::Real>(required_side);
     if (static_cast<long double>(enclosing) < required_side) {
         enclosing = std::nextafter(
             enclosing,
             std::numeric_limits<core::Real>::infinity());
-    }
-    if (!std::isfinite(enclosing)) {
-        throw std::overflow_error(
-            std::string("Octree ") + label
-            + " cannot be rounded outward in core::Real");
     }
     return std::max(nominal_side, enclosing);
 }
@@ -71,70 +44,119 @@ core::Vec3 child_center(
             ? parent_center.z + offset : parent_center.z - offset};
 }
 
-struct ParticleRangeSummary {
-    core::Real mass{0.0};
-    core::Vec3 center_of_mass{};
+struct Cube {
+    core::Vec3 center;
+    core::Real side;
 };
 
-ParticleRangeSummary summarize_particle_range(
+using detail::axis_extent_enclosed;
+
+constexpr std::array axes{&core::Vec3::x, &core::Vec3::y, &core::Vec3::z};
+
+// Set the mass and center of mass of a node from its sources `indices`, and its
+// side so that it encloses the cubes member(i), i < count: the sources, with side
+// zero, or the children.
+template <typename Member>
+void finalize_node(
     const core::ParticleStore& particles,
-    std::span<const OctreeIndex> particle_indices,
-    std::size_t begin,
-    std::size_t end,
-    std::string_view role) {
-    if (end <= begin || end > particle_indices.size()) {
-        throw std::logic_error(
-            std::string(role) + " particle range is invalid");
+    std::span<const OctreeIndex> indices,
+    OctreeNode& node,
+    std::size_t count,
+    const Member& member) {
+    const core::Vec3& center = node.geometric_center;
+    long double required_half = 0.0L;
+    for (std::size_t i = 0; i < count; ++i) {
+        const Cube cube = member(i);
+        for (const auto axis : axes) {
+            required_half = std::max(
+                required_half,
+                std::abs(static_cast<long double>(cube.center.*axis)
+                    - static_cast<long double>(center.*axis))
+                    + 0.5L * static_cast<long double>(cube.side));
+        }
     }
 
-    math::ExactPositiveDoubleSum mass_sum;
-    for (std::size_t index = begin; index < end; ++index) {
-        const std::size_t particle_index = static_cast<std::size_t>(
-            particle_indices[index]);
-        mass_sum.add(particles.mass_at(particle_index));
-    }
-    const core::Real total_mass = mass_sum.value();
-    if (!std::isfinite(total_mass) || !(total_mass > 0.0)) {
-        throw std::overflow_error(
-            std::string(role) + " total mass is not finite and positive");
+    // Compute the node's mass and center from its sources, not from
+    // already-rounded child masses and centers, which would make them depend
+    // on the partitioning of the tree.
+    if (indices.size() == 1) {
+        // The exact sum of one mass is that mass, and the exact mean of one
+        // position is that position (w x / w = x). The exact mean returns +0
+        // for a zero first moment, so -0 becomes +0 here too.
+        const OctreeIndex index = indices[0];
+        const auto single = [](core::Real x) { return x == 0.0 ? core::Real{0.0} : x; };
+        node.mass = particles.mass_at(index);
+        node.center_of_mass = {
+            single(particles.get_positions_x()[index]),
+            single(particles.get_positions_y()[index]),
+            single(particles.get_positions_z()[index])};
+    } else {
+        math::ExactPositiveDoubleSum mass_sum;
+        for (const OctreeIndex index : indices) mass_sum.add(particles.mass_at(index));
+        const auto mean = [&](std::span<const core::Real> position) {
+            return math::range_safe_weighted_mean(
+                indices.size(),
+                [&](std::size_t i) { return position[indices[i]]; },
+                [&](std::size_t i) { return particles.mass_at(indices[i]); },
+                mass_sum);
+        };
+        node.mass = mass_sum.value();
+        node.center_of_mass = {
+            mean(particles.get_positions_x()),
+            mean(particles.get_positions_y()),
+            mean(particles.get_positions_z())};
     }
 
-    const std::size_t particle_count = end - begin;
-    const auto particle_at = [&](std::size_t local_index) -> std::size_t {
-        return static_cast<std::size_t>(particle_indices[begin + local_index]);
+    // Verify the half-width actually used by traversal, including subnormal
+    // rounding of side/2.
+    const auto encloses = [&](core::Real half) {
+        for (std::size_t i = 0; i < count; ++i) {
+            const Cube cube = member(i);
+            for (const auto axis : axes) {
+                if (!axis_extent_enclosed(
+                        cube.center.*axis, center.*axis, core::Real{0.5} * cube.side, half)) {
+                    return false;
+                }
+            }
+        }
+        return true;
     };
-    const auto mass_at = [&](std::size_t local_index) -> core::Real {
-        return particles.mass_at(particle_at(local_index));
-    };
-    const std::string role_prefix(role);
-    ParticleRangeSummary summary;
-    summary.mass = total_mass;
-    summary.center_of_mass = {
-        math::range_safe_weighted_mean(
-            particle_count,
-            [&](std::size_t local_index) {
-                return particles.get_positions_x()[particle_at(local_index)];
-            },
-            mass_at,
-            total_mass,
-            role_prefix + " center x"),
-        math::range_safe_weighted_mean(
-            particle_count,
-            [&](std::size_t local_index) {
-                return particles.get_positions_y()[particle_at(local_index)];
-            },
-            mass_at,
-            total_mass,
-            role_prefix + " center y"),
-        math::range_safe_weighted_mean(
-            particle_count,
-            [&](std::size_t local_index) {
-                return particles.get_positions_z()[particle_at(local_index)];
-            },
-            mass_at,
-            total_mass,
-            role_prefix + " center z")};
-    return summary;
+    node.side_length = outward_enclosing_side(required_half, node.side_length);
+    while (!encloses(core::Real{0.5} * node.side_length)) {
+        node.side_length = std::nextafter(
+            node.side_length, std::numeric_limits<core::Real>::infinity());
+    }
+}
+
+// Combine stored child masses, centers and moments by a parallel-axis recurrence.
+// Terminal leaves contribute zero internal moment, including cells too small to
+// subdivide with distinct sources. Rounded child centers can have a residual
+// first moment, and each stored tensor is narrowed to float. The recurrence is
+// therefore approximate; visited leaves are still summed pair by pair.
+void fill_second_moments(
+    const core::TransientVector<OctreeNode>& nodes,
+    core::TransientVector<NodeSecondMoment>& moments) {
+    moments.resize(nodes.size());
+    // Children have larger indices than their parent.
+    for (std::size_t index = nodes.size(); index-- > 0;) {
+        const OctreeNode& node = nodes[index];
+        std::array<core::Real, 6> sum{};
+        for (OctreeIndex k = 0; k < node.child_count(); ++k) {
+            const OctreeNode& child = nodes[node.first_child + k];
+            const NodeSecondMoment& own = moments[node.first_child + k];
+            const core::Vec3 d =
+                (child.center_of_mass - node.center_of_mass) / node.side_length;
+            const std::array about{d.x * d.x, d.y * d.y, d.z * d.z,
+                                   d.x * d.y, d.x * d.z, d.y * d.z};
+            const core::Real ratio = child.side_length / node.side_length;
+            for (std::size_t c = 0; c < sum.size(); ++c) {
+                sum[c] += child.mass / node.mass * (about[c] + ratio * ratio * own[c]);
+            }
+        }
+        for (std::size_t c = 0; c < sum.size(); ++c) {
+            moments[index][c] = static_cast<float>(sum[c]);
+        }
+    }
 }
 
 } // namespace
@@ -156,11 +178,6 @@ std::size_t Octree::maximum_node_count(std::size_t particle_count) {
 }
 
 std::size_t Octree::traversal_stack_bound() const noexcept {
-    if (nodes_.empty()) return 0;
-    const std::size_t maximum = std::numeric_limits<std::size_t>::max();
-    if (maximum_subdivision_depth_ > (maximum - 1) / 7) {
-        return nodes_.size();
-    }
     return std::min(
         nodes_.size(),
         std::size_t{1} + 7 * maximum_subdivision_depth_);
@@ -168,379 +185,132 @@ std::size_t Octree::traversal_stack_bound() const noexcept {
 
 void Octree::build(
     const core::ParticleStore& particles,
-    const domain::DomainBounds& bounds) {
-    if (!std::isfinite(bounds.x_min) || !std::isfinite(bounds.x_max)
-        || !std::isfinite(bounds.y_min) || !std::isfinite(bounds.y_max)
-        || !std::isfinite(bounds.z_min) || !std::isfinite(bounds.z_max)) {
-        throw std::invalid_argument("Octree bounds must be finite");
-    }
-
-    const core::Real dx = bounds.x_max - bounds.x_min;
-    const core::Real dy = bounds.y_max - bounds.y_min;
-    const core::Real dz = bounds.z_max - bounds.z_min;
-    if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz)
-        || dx <= 0.0 || dy <= 0.0 || dz <= 0.0) {
-        throw std::invalid_argument(
-            "Octree bounds must have finite positive extents");
-    }
-
-    const core::Vec3 root_center{
-        std::midpoint(bounds.x_min, bounds.x_max),
-        std::midpoint(bounds.y_min, bounds.y_max),
-        std::midpoint(bounds.z_min, bounds.z_max)};
-    const core::Real root_side = std::max({dx, dy, dz});
-    if (!finite_vec3(root_center) || !std::isfinite(root_side)
-        || root_side <= 0.0) {
-        throw std::overflow_error(
-            "Octree root geometry is not representable");
-    }
-
+    core::Real box_size,
+    TreeMultipole multipole) {
     const std::size_t num_particles = particles.size();
     const std::size_t maximum_nodes = maximum_node_count(num_particles);
-    const auto uniform_mass = particles.get_uniform_mass();
-    if (uniform_mass.has_value()
-        && (!std::isfinite(*uniform_mass) || *uniform_mass <= 0.0)) {
-        throw std::invalid_argument(
-            "Octree uniform particle mass must be finite and positive");
-    }
-    for (std::size_t idx = 0; idx < num_particles; ++idx) {
-        const core::Vec3 position{
-            particles.get_positions_x()[idx],
-            particles.get_positions_y()[idx],
-            particles.get_positions_z()[idx]};
-        if (!finite_vec3(position)) {
-            throw std::invalid_argument(
-                "Octree particle positions must be finite");
-        }
-        if (position.x < bounds.x_min || position.x >= bounds.x_max
-            || position.y < bounds.y_min || position.y >= bounds.y_max
-            || position.z < bounds.z_min || position.z >= bounds.z_max) {
-            throw std::invalid_argument(
-                "Octree particle positions must lie in the half-open root bounds");
-        }
-        const core::Real mass = uniform_mass.has_value()
-            ? *uniform_mass : particles.get_masses()[idx];
-        if (!std::isfinite(mass) || mass <= 0.0) {
-            throw std::invalid_argument(
-                "Octree particle masses must be finite and positive");
-        }
-    }
 
-    // Input validation precedes mutation, preserving the last valid tree for all
-    // malformed-input failures. Once valid construction starts, existing
-    // allocations are reused. A later allocation/arithmetic failure clears the
-    // partial tree instead of retaining a second full tree for rollback.
+    // Existing allocations are reused.
     nodes_.clear();
+    second_moments_.clear();
     particle_indices_.clear();
     maximum_subdivision_depth_ = 0;
+    if (num_particles == 0) return;
 
-    try {
-        particle_indices_.resize(num_particles);
-        for (std::size_t idx = 0; idx < num_particles; ++idx) {
-            particle_indices_[idx] = static_cast<OctreeIndex>(idx);
-        }
+    particle_indices_.resize(num_particles);
+    std::iota(particle_indices_.begin(), particle_indices_.end(), OctreeIndex{0});
 
-        if (num_particles == 0) return;
+    // Occupied-child storage and unary-path compression give at most 2*N-1
+    // nodes. All are reserved at once, so the vector never grows.
+    nodes_.reserve(maximum_nodes);
 
-        // Sparse occupied-child storage plus unary-path compression guarantees
-        // at most 2*N-1 nodes. Reserving the admitted bound eliminates vector
-        // growth copies and makes runtime allocation match resource planning.
-        nodes_.reserve(maximum_nodes);
-
-        OctreeNode root;
-        root.geometric_center = root_center;
-        root.side_length = root_side;
-        root.particle_begin = 0;
-        root.particle_end = static_cast<OctreeIndex>(num_particles);
-        nodes_.push_back(root);
-        build_recursive(particles, 0, 0);
-    } catch (...) {
-        nodes_.clear();
-        particle_indices_.clear();
-        maximum_subdivision_depth_ = 0;
-        throw;
+    OctreeNode& root = nodes_.emplace_back();
+    const core::Real middle = core::Real{0.5} * box_size;
+    root.geometric_center = {middle, middle, middle};
+    root.side_length = box_size;
+    root.particle_end = static_cast<OctreeIndex>(num_particles);
+    build_recursive(particles, 0, 0);
+    if (multipole == TreeMultipole::SecondMoment) {
+        fill_second_moments(nodes_, second_moments_);
     }
-}
-
-void Octree::finalize_leaf(
-    const core::ParticleStore& particles,
-    OctreeIndex node_idx) {
-    OctreeNode& node = nodes_.at(static_cast<std::size_t>(node_idx));
-    node.first_child = octree_no_child;
-    node.child_mask = 0;
-
-    if (node.particle_begin == node.particle_end) {
-        throw std::logic_error(
-            "Sparse octree attempted to materialize an empty leaf");
-    }
-
-    long double required_half = 0.0L;
-    for (std::size_t idx = node.particle_begin;
-         idx < node.particle_end;
-         ++idx) {
-        const std::size_t particle_idx = static_cast<std::size_t>(
-            particle_indices_[idx]);
-        const long double position_x = static_cast<long double>(
-            particles.get_positions_x()[particle_idx]);
-        const long double position_y = static_cast<long double>(
-            particles.get_positions_y()[particle_idx]);
-        const long double position_z = static_cast<long double>(
-            particles.get_positions_z()[particle_idx]);
-        required_half = std::max({
-            required_half,
-            std::abs(position_x
-                - static_cast<long double>(node.geometric_center.x)),
-            std::abs(position_y
-                - static_cast<long double>(node.geometric_center.y)),
-            std::abs(position_z
-                - static_cast<long double>(node.geometric_center.z))});
-    }
-
-    const ParticleRangeSummary summary = summarize_particle_range(
-        particles,
-        std::span<const OctreeIndex>(particle_indices_),
-        static_cast<std::size_t>(node.particle_begin),
-        static_cast<std::size_t>(node.particle_end),
-        "Octree leaf");
-    node.mass = summary.mass;
-    node.center_of_mass = summary.center_of_mass;
-    node.side_length = outward_enclosing_side(
-        required_half,
-        node.side_length,
-        "leaf enclosing side");
 }
 
 void Octree::build_recursive(
     const core::ParticleStore& particles,
     OctreeIndex node_idx,
     std::size_t depth) {
-    const std::size_t node_pos = static_cast<std::size_t>(node_idx);
-    if (node_pos >= nodes_.size()) {
-        throw std::out_of_range("Octree recursive node index is invalid");
-    }
+    // build() has reserved every node, so the reference stays valid.
+    OctreeNode& node = nodes_[node_idx];
+    const std::array positions{
+        particles.get_positions_x(),
+        particles.get_positions_y(),
+        particles.get_positions_z()};
+    const auto indices = std::span(particle_indices_).subspan(
+        node.particle_begin, node.particle_end - node.particle_begin);
+    const auto finalize_leaf = [&] {
+        finalize_node(particles, indices, node, indices.size(), [&](std::size_t i) {
+            return Cube{particles.position(indices[i]), 0.0};
+        });
+    };
 
     while (true) {
         maximum_subdivision_depth_ = std::max(
             maximum_subdivision_depth_, depth);
+        if (indices.size() == 1) return finalize_leaf();
 
-        const std::size_t begin = nodes_[node_pos].particle_begin;
-        const std::size_t end = nodes_[node_pos].particle_end;
-        if (end <= begin || end > particle_indices_.size()) {
-            throw std::logic_error("Octree node particle range is invalid");
+        // Halve the range by x, each half by y and each quarter by z.
+        const core::Vec3 center = node.geometric_center;
+        std::array<std::size_t, 9> octant_bounds{};
+        octant_bounds[8] = indices.size();
+        for (std::size_t axis = 0, step = 8; axis < 3; ++axis, step /= 2) {
+            const auto position = positions[axis];
+            const core::Real middle = center.*axes[axis];
+            for (std::size_t low = 0; low < 8; low += step) {
+                octant_bounds[low + step / 2] = static_cast<std::size_t>(
+                    std::partition(
+                        indices.begin() + octant_bounds[low],
+                        indices.begin() + octant_bounds[low + step],
+                        [&](OctreeIndex particle) { return position[particle] < middle; })
+                    - indices.begin());
+            }
         }
-        const std::size_t count = end - begin;
-        const core::Vec3 center = nodes_[node_pos].geometric_center;
-        const core::Real side_length = nodes_[node_pos].side_length;
-
-        if (count == 1) {
-            finalize_leaf(particles, node_idx);
-            return;
-        }
-
-        std::size_t octant_bounds[9];
-        octant_bounds[0] = begin;
-        octant_bounds[8] = end;
-
-        auto partition_range = [&](std::size_t range_begin,
-                                   std::size_t range_end,
-                                   auto predicate) -> std::size_t {
-            if (range_begin == range_end) return range_begin;
-            auto it = std::partition(
-                particle_indices_.begin()
-                    + static_cast<std::ptrdiff_t>(range_begin),
-                particle_indices_.begin()
-                    + static_cast<std::ptrdiff_t>(range_end),
-                predicate);
-            return static_cast<std::size_t>(it - particle_indices_.begin());
-        };
-
-        auto pred_x = [&](OctreeIndex particle_idx) {
-            return particles.get_positions_x()[particle_idx] < center.x;
-        };
-        auto pred_y = [&](OctreeIndex particle_idx) {
-            return particles.get_positions_y()[particle_idx] < center.y;
-        };
-        auto pred_z = [&](OctreeIndex particle_idx) {
-            return particles.get_positions_z()[particle_idx] < center.z;
-        };
-
-        octant_bounds[4] = partition_range(
-            octant_bounds[0], octant_bounds[8], pred_x);
-        octant_bounds[2] = partition_range(
-            octant_bounds[0], octant_bounds[4], pred_y);
-        octant_bounds[6] = partition_range(
-            octant_bounds[4], octant_bounds[8], pred_y);
-        octant_bounds[1] = partition_range(
-            octant_bounds[0], octant_bounds[2], pred_z);
-        octant_bounds[3] = partition_range(
-            octant_bounds[2], octant_bounds[4], pred_z);
-        octant_bounds[5] = partition_range(
-            octant_bounds[4], octant_bounds[6], pred_z);
-        octant_bounds[7] = partition_range(
-            octant_bounds[6], octant_bounds[8], pred_z);
 
         std::uint8_t child_mask = 0;
-        unsigned int occupied_count = 0;
-        unsigned int sole_octant = 0;
         for (unsigned int octant = 0; octant < 8; ++octant) {
-            if (octant_bounds[octant + 1] == octant_bounds[octant]) continue;
-            child_mask = static_cast<std::uint8_t>(
-                static_cast<unsigned int>(child_mask) | (1U << octant));
-            sole_octant = octant;
-            ++occupied_count;
-        }
-        if (occupied_count == 0) {
-            throw std::logic_error(
-                "Octree partition produced no occupied child");
+            if (octant_bounds[octant + 1] != octant_bounds[octant]) child_mask |= 1U << octant;
         }
 
-        const core::Real child_side = core::Real{0.5} * side_length;
+        const core::Real child_side = core::Real{0.5} * node.side_length;
         const core::Real offset = core::Real{0.5} * child_side;
-        if (!(child_side > 0.0) || !(offset > 0.0)
-            || (center.x + offset == center.x && center.x - offset == center.x)
-            || (center.y + offset == center.y && center.y - offset == center.y)
-            || (center.z + offset == center.z && center.z - offset == center.z)) {
+        if (std::any_of(axes.begin(), axes.end(), [&](const auto axis) {
+                return center.*axis + offset == center.*axis
+                    && center.*axis - offset == center.*axis;
+            })) {
             // The next dyadic cell is not distinct in the coordinate
-            // representation. Keep the represented sources in one exact leaf;
-            // exact particle interactions are preferable to an arbitrary depth
-            // or epsilon-derived topology cutoff.
-            finalize_leaf(particles, node_idx);
-            return;
+            // representation: the sources form one leaf and act pair by pair.
+            return finalize_leaf();
         }
 
-        if (occupied_count == 1) {
-            const std::size_t first_idx = static_cast<std::size_t>(
-                particle_indices_[begin]);
-            const core::Real first_x = particles.get_positions_x()[first_idx];
-            const core::Real first_y = particles.get_positions_y()[first_idx];
-            const core::Real first_z = particles.get_positions_z()[first_idx];
-            bool identical = true;
-            for (std::size_t idx = begin + 1; idx < end; ++idx) {
-                const std::size_t particle_idx = static_cast<std::size_t>(
-                    particle_indices_[idx]);
-                if (particles.get_positions_x()[particle_idx] != first_x
-                    || particles.get_positions_y()[particle_idx] != first_y
-                    || particles.get_positions_z()[particle_idx] != first_z) {
-                    identical = false;
-                    break;
-                }
-            }
-            if (identical) {
-                finalize_leaf(particles, node_idx);
-                return;
-            }
+        if (std::has_single_bit(child_mask)) {
+            const bool identical = std::all_of(
+                positions.begin(), positions.end(), [&](const auto position) {
+                    return std::all_of(
+                        indices.begin(), indices.end(), [&](OctreeIndex particle) {
+                            return position[particle] == position[indices[0]];
+                        });
+                });
+            if (identical) return finalize_leaf();
 
-            // A unary subdivision carries no multipole information and only
-            // deepens traversal. Compress it in place while retaining the same
-            // particle range and exact geometric cell of the conventional path.
-            const core::Vec3 next_center = child_center(
-                center, offset, sole_octant);
-            if (!finite_vec3(next_center)) {
-                throw std::overflow_error(
-                    "Octree compressed child center is non-finite");
-            }
-            nodes_[node_pos].geometric_center = next_center;
-            nodes_[node_pos].side_length = child_side;
-            if (depth == std::numeric_limits<std::size_t>::max()) {
-                throw std::overflow_error(
-                    "Octree subdivision depth overflows size_t");
-            }
+            // A single occupied child carries no multipole information of its
+            // own and only deepens traversal: the node takes its cell.
+            node.geometric_center = child_center(
+                center, offset, static_cast<unsigned int>(std::countr_zero(child_mask)));
+            node.side_length = child_side;
             ++depth;
             continue;
         }
 
-        const std::size_t maximum_nodes = maximum_node_count(particles.size());
-        if (occupied_count > maximum_nodes - nodes_.size()) {
-            throw std::length_error(
-                "Octree occupied children exceed the admitted 2*N-1 node bound");
-        }
-
-        const OctreeIndex first_child = static_cast<OctreeIndex>(nodes_.size());
-        nodes_[node_pos].first_child = first_child;
-        nodes_[node_pos].child_mask = child_mask;
-        nodes_.resize(nodes_.size() + occupied_count);
-
-        std::size_t packed_child = static_cast<std::size_t>(first_child);
+        node.first_child = static_cast<OctreeIndex>(nodes_.size());
+        node.child_mask = child_mask;
         for (unsigned int octant = 0; octant < 8; ++octant) {
-            if ((static_cast<unsigned int>(child_mask)
-                 & (1U << octant)) == 0) {
-                continue;
-            }
-            OctreeNode& child = nodes_[packed_child++];
-            child.particle_begin = static_cast<OctreeIndex>(
-                octant_bounds[octant]);
-            child.particle_end = static_cast<OctreeIndex>(
-                octant_bounds[octant + 1]);
+            if (!node.has_child(octant)) continue;
+            OctreeNode& child = nodes_.emplace_back();
+            child.particle_begin =
+                node.particle_begin + static_cast<OctreeIndex>(octant_bounds[octant]);
+            child.particle_end =
+                node.particle_begin + static_cast<OctreeIndex>(octant_bounds[octant + 1]);
             child.side_length = child_side;
             child.geometric_center = child_center(center, offset, octant);
-            if (!finite_vec3(child.geometric_center)) {
-                throw std::overflow_error(
-                    "Octree child geometric center is non-finite");
-            }
         }
-
-        if (depth == std::numeric_limits<std::size_t>::max()) {
-            throw std::overflow_error(
-                "Octree subdivision depth overflows size_t");
+        for (OctreeIndex child = 0; child < node.child_count(); ++child) {
+            build_recursive(particles, node.first_child + child, depth + 1);
         }
-        const std::size_t child_depth = depth + 1;
-        const OctreeNode& topology = nodes_[node_pos];
-        for (unsigned int octant = 0; octant < 8; ++octant) {
-            if (!topology.has_child(octant)) continue;
-            build_recursive(
-                particles,
-                topology.child_index(octant),
-                child_depth);
-        }
-
-        OctreeNode& current = nodes_[node_pos];
-        long double required_half = 0.0L;
-        for (unsigned int octant = 0; octant < 8; ++octant) {
-            if (!current.has_child(octant)) continue;
-            const OctreeNode& child = nodes_[current.child_index(octant)];
-            const long double child_half = 0.5L
-                * static_cast<long double>(child.side_length);
-            required_half = std::max({
-                required_half,
-                std::abs(
-                    static_cast<long double>(child.geometric_center.x)
-                    - static_cast<long double>(current.geometric_center.x))
-                    + child_half,
-                std::abs(
-                    static_cast<long double>(child.geometric_center.y)
-                    - static_cast<long double>(current.geometric_center.y))
-                    + child_half,
-                std::abs(
-                    static_cast<long double>(child.geometric_center.z)
-                    - static_cast<long double>(current.geometric_center.z))
-                    + child_half});
-        }
-        const std::size_t child_count = current.occupied_child_count();
-        if (child_count != static_cast<std::size_t>(occupied_count)) {
-            throw std::logic_error(
-                "Octree packed child count disagrees with its topology mask");
-        }
-
-        // A node multipole is defined by its source particles, not by a second
-        // weighted average of already-rounded child masses and centers. The
-        // latter makes the monopole/center depend on topology partitioning and
-        // can move a representable center by one ulp. Recompute the final mass
-        // and first moment from this node's unchanged particle range.
-        const ParticleRangeSummary summary = summarize_particle_range(
-            particles,
-            std::span<const OctreeIndex>(particle_indices_),
-            static_cast<std::size_t>(current.particle_begin),
-            static_cast<std::size_t>(current.particle_end),
-            "Octree internal");
-        current.mass = summary.mass;
-        current.center_of_mass = summary.center_of_mass;
-        current.side_length = outward_enclosing_side(
-            required_half,
-            current.side_length,
-            "internal enclosing side");
-        return;
+        return finalize_node(particles, indices, node, node.child_count(), [&](std::size_t i) {
+            const OctreeNode& child = nodes_[node.first_child + i];
+            return Cube{child.geometric_center, child.side_length};
+        });
     }
 }
 
 } // namespace gravity
-} // namespace cosmo_nbody
+} // namespace hyowon

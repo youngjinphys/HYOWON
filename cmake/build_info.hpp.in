@@ -1,9 +1,10 @@
 #pragma once
 
 #include <ostream>
+#include <string>
 #include <string_view>
 
-namespace cosmo_nbody::build_info {
+namespace hyowon::build_info {
 
 inline constexpr std::string_view SOFTWARE_NAME = "HYOWON";
 inline constexpr std::string_view VERSION = "@PROJECT_VERSION@";
@@ -11,25 +12,44 @@ inline constexpr std::string_view RELEASE_STAGE = "@HYOWON_RELEASE_STAGE@";
 inline constexpr std::string_view SOURCE_COMMIT = "@HYOWON_SOURCE_COMMIT@";
 inline constexpr std::string_view SOURCE_TREE = "@HYOWON_SOURCE_TREE@";
 inline constexpr std::string_view SOURCE_STATE = "@HYOWON_SOURCE_STATE@";
-inline constexpr std::string_view SOURCE_CAPTURE_PHASE = "@HYOWON_SOURCE_CAPTURE_PHASE@";
+// SHA-256 over the names and contents of the files below app, include and src,
+// without dot files, dot directories and editor backups. The ranks of an MPI
+// launch compare it, because the order and content of their collectives are
+// part of the source.
+inline constexpr std::string_view SOURCE_DIGEST = "@HYOWON_SOURCE_DIGEST@";
 
 // Refreshed before each executable build. The commit and tree describe HEAD;
-// the state describes the working tree when captured. They do not identify
-// uncommitted file contents or edits made later during compilation, and are
-// not an executable attestation.
+// the state describes the working tree when captured. Only the digest tells
+// two source archives or two modified trees apart, and only by the files it
+// covers.
 inline bool write_version_if_requested(
     int argc, char* const* argv, std::ostream& out) {
-    if (argc != 2 || argv == nullptr || argv[1] == nullptr
-        || std::string_view(argv[1]) != "--version") {
+    if (argc != 2 || std::string_view(argv[1]) != "--version") {
         return false;
     }
     out << SOFTWARE_NAME << ' ' << VERSION << ' ' << RELEASE_STAGE << '\n'
         << "source_commit: " << SOURCE_COMMIT << '\n'
         << "source_tree: " << SOURCE_TREE << '\n'
         << "source_state: " << SOURCE_STATE << '\n'
-        << "source_capture_phase: " << SOURCE_CAPTURE_PHASE << '\n'
+        << "source_digest: " << SOURCE_DIGEST << '\n'
         << std::flush;
     return true;
 }
 
-} // namespace cosmo_nbody::build_info
+// Text of a build provenance file.
+inline std::string provenance_json(std::string_view product_kind) {
+    std::string json = "{\n  \"product_kind\": \"" + std::string(product_kind) + '"';
+    const auto add = [&](std::string_view key, std::string_view value) {
+        json.append(",\n  \"").append(key).append("\": \"").append(value).append("\"");
+    };
+    add("software_name", SOFTWARE_NAME);
+    add("software_version", VERSION);
+    add("release_stage", RELEASE_STAGE);
+    add("source_commit", SOURCE_COMMIT);
+    add("source_tree", SOURCE_TREE);
+    add("source_state", SOURCE_STATE);
+    add("source_digest", SOURCE_DIGEST);
+    return json + "\n}\n";
+}
+
+} // namespace hyowon::build_info

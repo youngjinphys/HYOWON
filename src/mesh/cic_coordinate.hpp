@@ -1,138 +1,89 @@
 #pragma once
 
-#include "cosmo_nbody/core/types.hpp"
-#include "cosmo_nbody/math/periodic_box.hpp"
+#include "hyowon/core/types.hpp"
+#include "hyowon/math/periodic_box.hpp"
+#include "hyowon/mesh/mesh_field.hpp"
+#include "hyowon/mesh/mesh_geometry.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
-#include <stdexcept>
 
-namespace cosmo_nbody::mesh::detail {
+namespace hyowon::mesh::detail {
 
 struct CICCoordinate1D {
     std::int64_t base{0};
     core::Real fraction{0.0};
 };
 
-struct CICWeight3D {
-    core::Real value{0.0};
-    bool lost_nonzero_product{false};
-};
-
-// Report underflow only when all three mathematical CIC factors are nonzero.
-inline CICWeight3D cic_weight_3d(
-    core::Real x_weight,
-    core::Real y_weight,
-    core::Real z_weight) noexcept {
-    const core::Real xy = x_weight * y_weight;
-    const core::Real xyz = xy * z_weight;
-    const bool mathematically_nonzero = x_weight != 0.0
-        && y_weight != 0.0
-        && z_weight != 0.0;
-    return {
-        xyz,
-        mathematically_nonzero && xyz == 0.0};
+inline constexpr std::array<core::Real, 2> cic_gather_axis_weights(
+    core::Real fraction) noexcept {
+    return {1.0 - fraction, fraction};
 }
 
-// Geometry admission and the upper scaled-coordinate bound are invariant
-// across particles. Keep them once per operation; the per-particle arithmetic
-// remains wrap, divide, clamp, floor and subtract in the original order.
+// Base cell of a finite periodic coordinate and the position in that cell.
 class CICCoordinateAxis {
 public:
-    CICCoordinateAxis(
-        core::Real box_size,
-        core::Real cell_size,
-        std::size_t mesh_size)
-        : box_size_(box_size), cell_size_(cell_size), mesh_size_(mesh_size) {
-        if (
-            mesh_size == 0
-            || mesh_size > static_cast<std::size_t>(
-                std::numeric_limits<std::int64_t>::max())
-            || !std::isfinite(box_size)
-            || box_size <= 0.0
-            || !std::isfinite(cell_size)
-            || cell_size <= 0.0) {
-            throw std::logic_error(
-                "CIC coordinate requires finite positive box/cell geometry and an indexable mesh");
-        }
-        if constexpr (
-            std::numeric_limits<std::size_t>::digits
-            > std::numeric_limits<core::Real>::digits) {
-            constexpr std::size_t first_collapsed_mesh_extent =
-                std::size_t{1} << std::numeric_limits<core::Real>::digits;
-            if (mesh_size >= first_collapsed_mesh_extent) {
-                throw std::logic_error(
-                    "CIC fractional coordinates are not representable at this mesh extent");
-            }
-        }
+    explicit CICCoordinateAxis(const MeshGeometry& geometry)
+        : box_size_(geometry.box_size()),
+          cell_size_(geometry.cell_size()),
+          upper_(std::nextafter(
+              static_cast<core::Real>(geometry.grid_size()), 0.0)) {}
 
-        const core::Real mesh_extent = static_cast<core::Real>(mesh_size);
-        if (!std::isfinite(mesh_extent)) {
-            throw std::logic_error("CIC mesh extent is not representable");
-        }
-        const core::Real reconstructed_box = mesh_extent * cell_size;
-        const core::Real geometry_scale = std::max(
-            std::abs(box_size), std::abs(reconstructed_box));
-        const core::Real geometry_tolerance = std::max(
-            core::Real{64.0}
-                * std::numeric_limits<core::Real>::epsilon()
-                * geometry_scale,
-            core::Real{4.0}
-                * std::numeric_limits<core::Real>::denorm_min());
-        if (
-            !std::isfinite(reconstructed_box)
-            || std::abs(reconstructed_box - box_size) > geometry_tolerance) {
-            throw std::logic_error(
-                "CIC box size, cell size, and mesh extent are inconsistent");
-        }
-
-        upper_ = std::nextafter(mesh_extent, core::Real{0.0});
-    }
-
-    CICCoordinate1D operator()(core::Real position) const {
-        const core::Real wrapped = math::wrap(position, box_size_);
-        if (
-            !std::isfinite(wrapped)
-            || wrapped < 0.0
-            || !(wrapped < box_size_)) {
-            throw std::logic_error(
-                "CIC periodic wrapping produced an invalid coordinate");
-        }
-        const core::Real unbounded_scaled = wrapped / cell_size_;
-        if (!std::isfinite(unbounded_scaled)) {
-            throw std::logic_error("CIC scaled coordinate is not finite");
-        }
-        const core::Real scaled = std::clamp(
-            unbounded_scaled,
-            core::Real{0.0},
-            upper_);
-        const auto base = static_cast<std::int64_t>(std::floor(scaled));
-        if (base < 0 || static_cast<std::uint64_t>(base) >= mesh_size_) {
-            throw std::logic_error("CIC bounded coordinate escaped the mesh domain");
-        }
-        const core::Real fraction = scaled - static_cast<core::Real>(base);
-        if (!(fraction >= 0.0 && fraction < 1.0)) {
-            throw std::logic_error("CIC bounded coordinate produced an invalid fraction");
-        }
-        return {base, fraction};
+    CICCoordinate1D operator()(core::Real position) const noexcept {
+        // The quotient can round up to the mesh size.
+        const core::Real scaled =
+            std::min(math::wrap(position, box_size_) / cell_size_, upper_);
+        const core::Real base = std::floor(scaled);
+        return {static_cast<std::int64_t>(base), scaled - base};
     }
 
 private:
     core::Real box_size_;
     core::Real cell_size_;
-    std::size_t mesh_size_;
     core::Real upper_;
 };
 
-inline CICCoordinate1D cic_coordinate_1d(
-    core::Real position,
-    core::Real box_size,
-    core::Real cell_size,
-    std::size_t mesh_size) {
-    return CICCoordinateAxis(box_size, cell_size, mesh_size)(position);
+// The mesh values at the eight nodes around a position, and the CIC weights
+// of the two nodes on each axis.
+struct CICStencil {
+    std::array<std::array<core::Real, 2>, 3> weight;
+    core::Real value[2][2][2];
+};
+
+// `right_ghost` is the plane after a slab; a full mesh does not need it.
+inline CICStencil gather_cic_stencil(
+    const MeshGeometry& geometry,
+    const CICCoordinateAxis& axis,
+    const RealField& field,
+    const RealField* right_ghost,
+    core::Real x,
+    core::Real y,
+    core::Real z) {
+    const std::array<CICCoordinate1D, 3> cell{axis(x), axis(y), axis(z)};
+    CICStencil stencil;
+    for (std::size_t dim = 0; dim < 3; ++dim) {
+        stencil.weight[dim] = cic_gather_axis_weights(cell[dim].fraction);
+    }
+    const std::size_t begin = geometry.local_0_start();
+    for (int ox = 0; ox < 2; ++ox) {
+        const std::size_t gx = geometry.wrap_index(cell[0].base + ox);
+        const bool local = gx >= begin && gx < begin + geometry.local_n0();
+        const core::Real* const plane = local
+            ? field.data() + geometry.real_index(gx - begin, 0, 0)
+            : right_ghost->data();
+        for (int oy = 0; oy < 2; ++oy) {
+            const core::Real* const row = plane
+                + geometry.wrap_index(cell[1].base + oy) * geometry.grid_size();
+            for (int oz = 0; oz < 2; ++oz) {
+                stencil.value[ox][oy][oz] =
+                    row[geometry.wrap_index(cell[2].base + oz)];
+            }
+        }
+    }
+    return stencil;
 }
 
-} // namespace cosmo_nbody::mesh::detail
+} // namespace hyowon::mesh::detail

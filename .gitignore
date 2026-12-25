@@ -1,24 +1,12 @@
 # Compiler products
 *.d
-*.slo
-*.lo
 *.o
-*.obj
 *.gch
 *.pch
-*.ilk
-*.pdb
 *.so
 *.dylib
-*.dll
 *.so.*
-*.mod
-*.smod
-*.lai
-*.la
 *.a
-*.lib
-*.exe
 *.out
 *.app
 *.dwo
@@ -55,4 +43,3 @@ __pycache__/
 *.h5
 /runs/
 /run/
-/dist/

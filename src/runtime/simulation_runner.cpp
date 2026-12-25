@@ -1,29 +1,25 @@
-#include "cosmo_nbody/runtime/simulation_runner.hpp"
+#include "hyowon/runtime/simulation_runner.hpp"
 
-#include "cosmo_nbody/domain/mpi_global_id_check.hpp"
-#include "cosmo_nbody/ic/distributed_snapshot_ingest.hpp"
-#include "cosmo_nbody/io/durable_text_publication.hpp"
-#include "cosmo_nbody/io/parallel_snapshot_io.hpp"
-#include "cosmo_nbody/io/restart_checkpoint_io.hpp"
-#include "cosmo_nbody/runtime/mpi_collective_stage.hpp"
-#include "cosmo_nbody/runtime/thread_policy.hpp"
-#include "cosmo_nbody/validation/conservation_checks.hpp"
-#include "cosmo_nbody/validation/force_balance_diagnostics.hpp"
-#include "cosmo_nbody/validation/force_energy_work.hpp"
-#include "cosmo_nbody/validation/layzer_irvine_ratio.hpp"
-#include "cosmo_nbody/validation/layzer_irvine_timeline.hpp"
+#include "hyowon/ic/distributed_snapshot_ingest.hpp"
+#include "hyowon/ic/initial_conditions.hpp"
+#include "hyowon/io/durable_publication.hpp"
+#include "hyowon/io/parallel_snapshot_io.hpp"
+#include "hyowon/io/restart_checkpoint_io.hpp"
+#include "hyowon/io/snapshot_io.hpp"
+#include "hyowon/runtime/mpi_collective_stage.hpp"
+#include "hyowon/validation/conservation_checks.hpp"
+#include "hyowon/validation/force_balance_diagnostics.hpp"
+#include "hyowon/validation/force_energy_work.hpp"
+#include "hyowon/validation/layzer_irvine_timeline.hpp"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <cmath>
-#include <cstdlib>
 #include <cstdint>
-#include <exception>
-#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <locale>
 #include <memory>
 #include <optional>
 #include <span>
@@ -33,341 +29,118 @@
 #include <utility>
 #include <vector>
 
-#ifdef COSMO_NBODY_HAS_MPI
+#ifdef HYOWON_HAS_MPI
 #include <mpi.h>
 #endif
 
-namespace cosmo_nbody::runtime {
+namespace hyowon::runtime {
 namespace {
 
-void synchronize_exception_or_rethrow(
-    bool mpi_active,
-    std::exception_ptr local_exception,
-    int mpi_size,
-    const char* context) {
-    if (mpi_active) {
-#ifdef COSMO_NBODY_HAS_MPI
-        synchronize_mpi_exception(local_exception, mpi_size, context);
-        return;
+// What the minima and maxima of a memory sample are.
+constexpr std::array<const char*, 4> memory_fields{
+    "current_rss_bytes", "peak_rss_bytes", "owned_particles", "ghost_particles"};
+
+#if defined(__linux__)
+constexpr const char* memory_source = "linux_proc_self_status_vmrss_vmhwm";
+#elif defined(__APPLE__)
+constexpr const char* memory_source = "darwin_mach_task_resident_and_rusage_ru_maxrss";
 #else
-        (void)mpi_size;
-        (void)context;
-        throw std::logic_error("MPI active state in non-MPI build");
+constexpr const char* memory_source = "unavailable";
 #endif
-    }
-    if (local_exception) std::rethrow_exception(local_exception);
-}
 
-std::uint64_t checked_size_to_u64(std::size_t value, const char* label) {
-    if constexpr (sizeof(std::size_t) > sizeof(std::uint64_t)) {
-        if (value > static_cast<std::size_t>(
-                std::numeric_limits<std::uint64_t>::max())) {
-            throw std::overflow_error(std::string(label) + " exceeds uint64_t");
-        }
+core::Real compute_runtime_force_balance(
+    core::ParticleStore& particles, int mpi_size) {
+    validation::ForceSums local{};
+    std::vector<validation::ForceSums> rank_sums;
+    run_mpi_stage(mpi_size, "Force-balance summation", [&] {
+        local = validation::force_sums(
+            [&](std::size_t index) { return particles.mass_at(index); },
+            particles.get_accelerations_x(),
+            particles.get_accelerations_y(),
+            particles.get_accelerations_z());
+        rank_sums.assign(static_cast<std::size_t>(mpi_size), local);
+    });
+#ifdef HYOWON_HAS_MPI
+    if (mpi_size > 1) {
+        MPI_Allgather(
+            local.data(), 4, MPI_LONG_DOUBLE,
+            rank_sums.data(), 4, MPI_LONG_DOUBLE, MPI_COMM_WORLD);
     }
-    return static_cast<std::uint64_t>(value);
-}
-
-int checked_snapshot_index(std::size_t index) {
-    if (index > static_cast<std::size_t>(
-            std::numeric_limits<int>::max())) {
-        throw std::overflow_error("Snapshot index exceeds int range");
-    }
-    return static_cast<int>(index);
-}
-
-core::Real stable_layzer_irvine_log_interval(
-    core::Real current_a,
-    core::Real previous_a) {
-    if (!std::isfinite(current_a) || !std::isfinite(previous_a)
-        || current_a <= previous_a || previous_a <= 0.0) {
-        throw std::invalid_argument(
-            "Layzer-Irvine diagnostic scale interval must be finite and increasing");
-    }
-    const long double current = static_cast<long double>(current_a);
-    const long double previous = static_cast<long double>(previous_a);
-    const long double relative = (current - previous) / previous;
-    const long double interval = std::isfinite(relative) && relative <= 0.5L
-        ? std::log1p(relative)
-        : std::log(current) - std::log(previous);
-    if (!std::isfinite(interval) || interval <= 0.0L
-        || interval > static_cast<long double>(
-            std::numeric_limits<core::Real>::max())) {
-        throw std::overflow_error(
-            "Layzer-Irvine diagnostic logarithmic interval is not representable");
-    }
-    return static_cast<core::Real>(interval);
-}
-
-validation::ForceBalanceDiagnostics compute_runtime_force_balance(
-    const core::ParticleStore& particles,
-    std::span<const core::Real> acceleration_x,
-    std::span<const core::Real> acceleration_y,
-    std::span<const core::Real> acceleration_z,
-    std::size_t owned,
-    bool mpi_active,
-    int mpi_size) {
-    const auto uniform_mass = particles.get_uniform_mass();
-
-    if (!mpi_active) {
-        if (uniform_mass.has_value()) {
-            return validation::compute_force_balance_diagnostics(
-                *uniform_mass,
-                acceleration_x.first(owned),
-                acceleration_y.first(owned),
-                acceleration_z.first(owned));
-        }
-        return validation::compute_force_balance_diagnostics(
-            particles.get_masses().first(owned),
-            acceleration_x.first(owned),
-            acceleration_y.first(owned),
-            acceleration_z.first(owned));
-    }
-
-#ifndef COSMO_NBODY_HAS_MPI
-    (void)mpi_size;
-    throw std::logic_error("MPI force balance requested in non-MPI build");
-#else
-    if (mpi_size <= 0) {
-        throw std::logic_error("MPI force balance requires a positive rank count");
-    }
-
-    const int local_mass_mode = uniform_mass.has_value() ? 1 : 2;
-    int minimum_mass_mode = 0;
-    int maximum_mass_mode = 0;
-    const int mass_min_status = MPI_Allreduce(
-        &local_mass_mode,
-        &minimum_mass_mode,
-        1,
-        MPI_INT,
-        MPI_MIN,
-        MPI_COMM_WORLD);
-    const int mass_max_status = MPI_Allreduce(
-        &local_mass_mode,
-        &maximum_mass_mode,
-        1,
-        MPI_INT,
-        MPI_MAX,
-        MPI_COMM_WORLD);
-    if (mass_min_status != MPI_SUCCESS || mass_max_status != MPI_SUCCESS) {
-        throw std::runtime_error(
-            "Force-balance mass-representation reduction failed");
-    }
-    if (minimum_mass_mode != maximum_mass_mode) {
-        throw std::runtime_error(
-            "Force-balance mass representation differs across MPI ranks");
-    }
-
-    std::exception_ptr local_exception;
-    int local_exponent = std::numeric_limits<int>::min();
-    try {
-        if (uniform_mass.has_value()) {
-            local_exponent = validation::force_balance_common_exponent(
-                *uniform_mass,
-                acceleration_x.first(owned),
-                acceleration_y.first(owned),
-                acceleration_z.first(owned));
-        } else {
-            local_exponent = validation::force_balance_common_exponent(
-                particles.get_masses().first(owned),
-                acceleration_x.first(owned),
-                acceleration_y.first(owned),
-                acceleration_z.first(owned));
-        }
-    } catch (...) {
-        local_exception = std::current_exception();
-    }
-    synchronize_mpi_exception(
-        local_exception,
-        mpi_size,
-        "Force-balance exponent construction");
-
-    int global_exponent = std::numeric_limits<int>::min();
-    if (MPI_Allreduce(
-            &local_exponent,
-            &global_exponent,
-            1,
-            MPI_INT,
-            MPI_MAX,
-            MPI_COMM_WORLD) != MPI_SUCCESS) {
-        throw std::runtime_error(
-            "Force-balance common-exponent reduction failed");
-    }
-
-    validation::ForceBalanceScaledSums local_sums;
-    local_exception = nullptr;
-    try {
-        if (uniform_mass.has_value()) {
-            local_sums = validation::compute_force_balance_scaled_sums(
-                *uniform_mass,
-                acceleration_x.first(owned),
-                acceleration_y.first(owned),
-                acceleration_z.first(owned),
-                global_exponent);
-        } else {
-            local_sums = validation::compute_force_balance_scaled_sums(
-                particles.get_masses().first(owned),
-                acceleration_x.first(owned),
-                acceleration_y.first(owned),
-                acceleration_z.first(owned),
-                global_exponent);
-        }
-    } catch (...) {
-        local_exception = std::current_exception();
-    }
-    synchronize_mpi_exception(
-        local_exception,
-        mpi_size,
-        "Force-balance scaled summation");
-
-    const std::array<long double, 4> local_values{
-        local_sums.scaled_force_x,
-        local_sums.scaled_force_y,
-        local_sums.scaled_force_z,
-        local_sums.scaled_denominator,
-    };
-    const auto force_balance_memory = validation::force_balance_memory_plan(
-        local_sums.particle_count,
-        true,
-        static_cast<std::uint64_t>(mpi_size));
-    std::vector<long double> gathered_values;
-    std::vector<std::uint64_t> gathered_counts;
-    std::vector<validation::ForceBalanceScaledSums> partials;
-    std::exception_ptr allocation_exception;
-    try {
-        if (force_balance_memory.mpi_rank_count
-                > static_cast<std::uint64_t>(
-                    std::numeric_limits<std::size_t>::max())
-            || force_balance_memory.mpi_gathered_value_count
-                > static_cast<std::uint64_t>(
-                    std::numeric_limits<std::size_t>::max())) {
-            throw std::overflow_error(
-                "Force-balance gather storage size exceeds size_t range");
-        }
-        const std::size_t rank_count = static_cast<std::size_t>(
-            force_balance_memory.mpi_rank_count);
-        const std::size_t gathered_value_count = static_cast<std::size_t>(
-            force_balance_memory.mpi_gathered_value_count);
-        if (gathered_value_count != rank_count * local_values.size()) {
-            throw std::logic_error(
-                "Force-balance memory plan disagrees with the MPI value layout");
-        }
-        gathered_values.resize(gathered_value_count);
-        gathered_counts.resize(rank_count);
-        partials.resize(rank_count);
-    } catch (...) {
-        allocation_exception = std::current_exception();
-    }
-    synchronize_mpi_exception(
-        allocation_exception,
-        mpi_size,
-        "Force-balance rank-partial gather storage allocation");
-
-    const std::uint64_t local_count = local_sums.particle_count;
-    const int values_status = MPI_Allgather(
-        local_values.data(),
-        static_cast<int>(local_values.size()),
-        MPI_LONG_DOUBLE,
-        gathered_values.data(),
-        static_cast<int>(local_values.size()),
-        MPI_LONG_DOUBLE,
-        MPI_COMM_WORLD);
-    const int counts_status = MPI_Allgather(
-        &local_count,
-        1,
-        MPI_UINT64_T,
-        gathered_counts.data(),
-        1,
-        MPI_UINT64_T,
-        MPI_COMM_WORLD);
-    if (values_status != MPI_SUCCESS || counts_status != MPI_SUCCESS) {
-        throw std::runtime_error(
-            "Force-balance rank-partial gather failed");
-    }
-
-    for (int rank = 0; rank < mpi_size; ++rank) {
-        const std::size_t rank_index = static_cast<std::size_t>(rank);
-        const std::size_t offset = rank_index * local_values.size();
-        partials[rank_index] = validation::ForceBalanceScaledSums{
-            global_exponent,
-            gathered_values[offset],
-            gathered_values[offset + 1],
-            gathered_values[offset + 2],
-            gathered_values[offset + 3],
-            gathered_counts[rank_index],
-        };
-    }
-    return validation::force_balance_diagnostics_from_scaled_sums(
-        validation::combine_force_balance_scaled_sums(partials));
 #endif
+    return validation::force_balance_residual(validation::add_force_sums(rank_sums));
 }
-
-#ifdef COSMO_NBODY_HAS_MPI
-void require_rank_restart_state_agreement(
-    core::Real current_a,
-    std::size_t current_step) {
-    const std::uint64_t local_step = static_cast<std::uint64_t>(current_step);
-    std::uint64_t step_min = 0;
-    std::uint64_t step_max = 0;
-    core::Real a_min = 0.0;
-    core::Real a_max = 0.0;
-    const int step_min_status = MPI_Allreduce(
-        &local_step, &step_min, 1, MPI_UINT64_T, MPI_MIN, MPI_COMM_WORLD);
-    const int step_max_status = MPI_Allreduce(
-        &local_step, &step_max, 1, MPI_UINT64_T, MPI_MAX, MPI_COMM_WORLD);
-    const int a_min_status = MPI_Allreduce(
-        &current_a, &a_min, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
-    const int a_max_status = MPI_Allreduce(
-        &current_a, &a_max, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-    if (step_min_status != MPI_SUCCESS
-        || step_max_status != MPI_SUCCESS
-        || a_min_status != MPI_SUCCESS
-        || a_max_status != MPI_SUCCESS) {
-        const int status = step_min_status != MPI_SUCCESS
-            ? step_min_status
-            : step_max_status != MPI_SUCCESS
-                ? step_max_status
-                : a_min_status != MPI_SUCCESS
-                    ? a_min_status : a_max_status;
-        (void)MPI_Abort(MPI_COMM_WORLD, status);
-        std::abort();
-    }
-    if (step_min != step_max || a_min != a_max) {
-        throw std::runtime_error(
-            "Restart checkpoint shards disagree on step or scale factor");
-    }
-}
-#endif
 
 } // namespace
 
-void SimulationRunner::setup_initial_conditions() {
-    if (!runtime_context_.mpi_active() || runtime_context_.size() == 1) {
-        setup_initial_conditions_serial();
-        return;
-    }
-    if (config_.get_ic().mode != "snapshot") {
-        throw std::runtime_error(
-            "Fresh MPI generated-IC ingestion is disabled because the current "
-            "LPT pipeline is root-concentrated. Generate a serial immutable "
-            "snapshot IC and start the distributed run from that file, or "
-            "implement distributed FFT/LPT ingestion before enabling generated "
-            "MPI ICs.");
-    }
+SimulationRunner::SimulationRunner(
+    const config::SimulationParameters& config,
+    time::TimeStepper schedule,
+    io::RunArtifactLayout artifact_layout,
+    const RuntimeContext& runtime_context)
+    : config_(config),
+      runtime_context_(runtime_context),
+      cosmo_model_(config.get_cosmology()),
+      drift_kick_(cosmo_model_),
+      mesh_geom_(config.get_box().L, config.get_box().N_mesh),
+      domain_decomp_(
+          config,
+          runtime_context_.rank(),
+          runtime_context_.size()),
+      artifact_layout_(std::move(artifact_layout)),
+      stepper_(std::move(schedule)) {}
 
-    ic::load_snapshot_distributed(
-        config_,
-        domain_decomp_,
-        particles_,
-        runtime_context_.rank(),
-        runtime_context_.size());
-    domain_decomp_.exchange_ghosts(
-        particles_, required_ghost_width());
-    current_a_ = 1.0 / (1.0 + config_.get_time().z_start);
-    current_step_ = 0;
-    io::clear_process_restart_parent();
-    resumed_from_restart_ = false;
-    particles_.set_acceleration_validity(core::FieldValidity::INVALID);
+void SimulationRunner::initialize_force_solver() {
+    record_memory_sample("runner_before_solver");
+    // These constructors prepare only local objects. Collective FFT planning
+    // begins later, so agree on their success first.
+    run_mpi_stage(runtime_context_.size(), "Force solver setup", [&] {
+        switch (config_.solver_kind()) {
+        case config::SolverKind::PM:
+            pm_solver_ = std::make_unique<gravity::PMSolver>(
+                mesh_geom_,
+                mesh::PMForceMethod{0.0, config_.get_gravity().deconvolve_cic},
+                config_.get_runtime().mpi_enabled,
+                config_.get_memory_policy());
+            break;
+        case config::SolverKind::TreePM:
+            treepm_solver_ = std::make_unique<gravity::TreePMSolver>(
+                config_, mesh_geom_);
+            break;
+        }
+    });
+    record_memory_sample("runner_after_solver");
+}
+
+core::Real SimulationRunner::required_ghost_width() const {
+    return config_.solver_kind() == config::SolverKind::TreePM ? config_.r_cut() : 0.0;
+}
+
+void SimulationRunner::setup_initial_conditions() {
+    if (runtime_context_.size() > 1) {
+        if (config_.get_ic().mode != "snapshot") {
+            throw std::runtime_error(
+                "ic.mode = \"generate\" needs a single MPI rank, because initial "
+                "conditions are generated serially. Write them with hyowon_make_ic "
+                "and start from that file with ic.mode = \"snapshot\".");
+        }
+#ifdef HYOWON_HAS_MPI
+        ic::load_snapshot_distributed(
+            config_,
+            domain_decomp_,
+            particles_,
+            runtime_context_.rank(),
+            runtime_context_.size());
+#endif
+    } else {
+        if (config_.get_ic().mode == "snapshot") {
+            ic::InitialConditions::load_snapshot(config_, particles_);
+        } else {
+            initial_condition_evidence_ =
+                ic::InitialConditions::generate(config_, cosmo_model_, particles_);
+        }
+        domain_decomp_.partition_domain(particles_);
+    }
+    domain_decomp_.exchange_ghosts(particles_, required_ghost_width());
 }
 
 void SimulationRunner::initialize() {
@@ -378,336 +151,87 @@ void SimulationRunner::initialize() {
 
 void SimulationRunner::initialize_from_restart(
     const std::string& filename) {
-    if (runtime_context_.size() == 1) {
-        initialize_from_restart_serial(filename);
-        return;
-    }
+    const int rank = runtime_context_.rank();
+    const int size = runtime_context_.size();
 
-    if (!runtime_context_.mpi_active()) {
-        throw std::logic_error(
-            "Multi-rank restart requested without active MPI");
-    }
+    // A checkpoint keeps only the digest of the source snapshot. Read the
+    // snapshot again so that resumed outputs record the same seed, LPT, mesh
+    // and spectrum as those of an uninterrupted run.
+    ic::InitialConditions::admit_snapshot_provenance(config_, rank, size);
+    restart_parent_ = io::read_restart_checkpoint_collective(
+        config_, filename, rank, size, particles_, stepper_);
 
-#ifndef COSMO_NBODY_HAS_MPI
-    throw std::logic_error("MPI restart requested in non-MPI build");
-#else
-    // Re-establish source-IC lineage from the exact configured object before
-    // restoring dynamics. This is descriptor-only; rank 0 does not reread
-    // particle phase space and peers never open the source path.
-    ic::admit_snapshot_provenance_distributed(
-        config_,
-        runtime_context_.rank(),
-        runtime_context_.size());
-    std::optional<std::filesystem::path> checkpoint_directory;
-    std::optional<time::TimeStepper> restored_stepper;
-    std::exception_ptr preparation_exception;
-    try {
-        checkpoint_directory.emplace(
-            std::filesystem::absolute(filename).lexically_normal());
-        const core::Real a_start =
-            1.0 / (1.0 + config_.get_time().z_start);
-        const core::Real a_end =
-            1.0 / (1.0 + config_.get_time().z_final);
-        restored_stepper.emplace(
-            a_start,
-            a_end,
-            config_.get_time().delta_ln_a,
-            config_.get_output().snapshot_scale_factors);
-    } catch (...) {
-        preparation_exception = std::current_exception();
-    }
-    synchronize_mpi_exception(
-        preparation_exception,
-        runtime_context_.size(),
-        "Restart checkpoint state preparation");
-
-    core::ParticleStore restored_particles;
-    std::string parent_manifest_sha256;
-    std::exception_ptr read_exception;
-    try {
-        parent_manifest_sha256 = io::read_restart_checkpoint_collective(
-            config_,
-            *checkpoint_directory,
-            runtime_context_.rank(),
-            runtime_context_.size(),
-            restored_particles,
-            *restored_stepper);
-    } catch (...) {
-        read_exception = std::current_exception();
-    }
-    synchronize_mpi_exception(
-        read_exception,
-        runtime_context_.size(),
-        "Restart checkpoint ingestion");
-
-    domain::require_globally_unique_particle_ids(
-        restored_particles.get_ids().first(
-            restored_particles.num_owned_particles()));
-    const core::Real restored_a = restored_stepper->current_a();
-    const std::size_t restored_step = restored_stepper->current_step();
-    require_rank_restart_state_agreement(restored_a, restored_step);
-
-    restored_particles.clear_ghosts();
-    domain_decomp_.partition_domain(restored_particles);
-    domain_decomp_.exchange_ghosts(
-        restored_particles, required_ghost_width());
-    restored_particles.set_acceleration_validity(core::FieldValidity::INVALID);
-
-    std::exception_ptr lineage_exception;
-    try {
-        io::set_process_restart_parent(parent_manifest_sha256);
-        resumed_from_restart_ = true;
-    } catch (...) {
-        lineage_exception = std::current_exception();
-    }
-    synchronize_mpi_exception(
-        lineage_exception,
-        runtime_context_.size(),
-        "Restart parent provenance publication");
-
-    initial_condition_evidence_.reset();
-    particles_ = std::move(restored_particles);
-    current_a_ = restored_a;
-    current_step_ = restored_step;
+    domain_decomp_.partition_domain(particles_);
+    domain_decomp_.exchange_ghosts(particles_, required_ghost_width());
     initialize_force_solver();
     record_memory_sample("post_restart_initialization");
 
-    if (runtime_context_.rank() == 0) {
+    if (rank == 0) {
         std::cout << "Loaded restart checkpoint at step "
-                  << current_step_
-                  << " and a = " << std::setprecision(17)
-                  << current_a_ << "\n";
+                  << stepper_.current_step()
+                  << " and a = " << stepper_.current_a() << "\n";
     }
-    return;
-#endif
 }
 
-void SimulationRunner::write_snapshot_collective(
-    core::Real a,
-    int snapshot_index) const {
-    if (runtime_context_.size() == 1) {
-        io_.write_snapshot_to_path(
-            particles_,
-            a,
-            artifact_layout_.snapshot_path(snapshot_index).string());
+void SimulationRunner::write_snapshot_collective(int snapshot_index) const {
+    const core::Real a = stepper_.current_a();
+#ifdef HYOWON_HAS_MPI
+    if (runtime_context_.size() > 1) {
+        io::write_parallel_snapshot(
+            config_, particles_, a, snapshot_index, artifact_layout_, restart_parent_);
         return;
     }
-    if (!runtime_context_.mpi_active()) {
-        throw std::logic_error(
-            "Multi-rank snapshot requested without active MPI");
-    }
-    io::ParallelSnapshotIO parallel_io(
-        config_, artifact_layout_.snapshots_directory());
-    parallel_io.write_snapshot(particles_, a, snapshot_index);
-}
-
-void SimulationRunner::write_restart_collective(
-    const time::TimeStepper& stepper) const {
-    const auto restart_base = artifact_layout_.restart_base_path();
-    if (runtime_context_.size() == 1) {
-        restart_io_.write_restart(
-            particles_, stepper, restart_base.string());
-        return;
-    }
-    if (!runtime_context_.mpi_active()) {
-        throw std::logic_error(
-            "Multi-rank restart requested without active MPI");
-    }
-#ifndef COSMO_NBODY_HAS_MPI
-    throw std::logic_error("MPI restart requested in non-MPI build");
-#else
-    io::write_restart_checkpoint_collective(
-        config_,
-        particles_,
-        stepper,
-        restart_base,
-        runtime_context_.rank(),
-        runtime_context_.size());
 #endif
+    io::write_snapshot(
+        config_, particles_, a, artifact_layout_.snapshot_path(snapshot_index),
+        io::ExistingOutput::Refuse, nullptr, restart_parent_);
 }
 
 void SimulationRunner::record_memory_sample(std::string_view phase) {
-    const bool diagnostics_enabled =
-        config_.get_validation().write_diagnostics;
-    const bool operational_milestone =
-        phase == "runner_before_solver"
-        || phase == "runner_after_solver"
-        || phase == "post_initialization"
-        || phase == "post_restart_initialization"
-        || phase == "run_start"
-        || phase == "post_force"
-        || phase == "post_snapshot"
-        || phase == "post_restart_checkpoint"
-        || phase == "terminal";
-    if (!diagnostics_enabled && !operational_milestone) return;
+    if (!config_.get_validation().write_diagnostics) return;
 
     const RuntimeMemoryObservation memory =
         runtime_context_.observe_process_memory();
-    const std::uint64_t owned = checked_size_to_u64(
-        particles_.num_owned_particles(), "Owned particle count");
-    const std::uint64_t ghosts = checked_size_to_u64(
-        particles_.num_ghost_particles(), "Ghost particle count");
     constexpr std::size_t fields_per_rank = 5;
     const std::array<std::uint64_t, fields_per_rank> local_fields{
         memory.available ? 1U : 0U,
-        memory.available ? memory.current_rss_bytes : 0U,
-        memory.available ? memory.peak_rss_bytes : 0U,
-        owned,
-        ghosts};
-    std::vector<std::uint64_t> gathered_fields;
-
-    if (runtime_context_.mpi_active() && runtime_context_.size() > 1) {
-#ifndef COSMO_NBODY_HAS_MPI
-        throw std::logic_error("MPI memory telemetry requested in non-MPI build");
-#else
-        require_active_mpi_main_thread("Runtime memory telemetry");
-        int allocation_failed = 0;
-        if (runtime_context_.rank() == 0) {
-            try {
-                gathered_fields.resize(
-                    static_cast<std::size_t>(runtime_context_.size())
-                    * fields_per_rank);
-            } catch (...) {
-                allocation_failed = 1;
-            }
-        }
-        int any_allocation_failed = 0;
-        if (MPI_Allreduce(
-                &allocation_failed, &any_allocation_failed, 1,
-                MPI_INT, MPI_MAX, MPI_COMM_WORLD) != MPI_SUCCESS) {
-            throw std::runtime_error(
-                "Runtime memory telemetry allocation agreement failed");
-        }
-        if (any_allocation_failed != 0) {
-            throw std::runtime_error(
-                "Runtime memory telemetry root allocation failed");
-        }
-        if (MPI_Gather(
-                local_fields.data(),
-                static_cast<int>(local_fields.size()), MPI_UINT64_T,
-                runtime_context_.rank() == 0
-                    ? gathered_fields.data() : nullptr,
-                static_cast<int>(local_fields.size()), MPI_UINT64_T,
-                0, MPI_COMM_WORLD) != MPI_SUCCESS) {
-            throw std::runtime_error(
-                "Runtime memory telemetry MPI gather failed");
-        }
+        memory.current_rss_bytes,
+        memory.peak_rss_bytes,
+        particles_.num_owned_particles(),
+        particles_.num_ghost_particles()};
+    std::vector<std::uint64_t> gathered_fields(local_fields.begin(), local_fields.end());
+#ifdef HYOWON_HAS_MPI
+    if (runtime_context_.size() > 1) {
+        gathered_fields.resize(fields_per_rank
+            * static_cast<std::size_t>(runtime_context_.size()));
+        MPI_Gather(
+            local_fields.data(), fields_per_rank, MPI_UINT64_T,
+            gathered_fields.data(), fields_per_rank, MPI_UINT64_T,
+            0, MPI_COMM_WORLD);
+    }
 #endif
-    } else {
-        gathered_fields.assign(local_fields.begin(), local_fields.end());
-    }
+    if (runtime_context_.rank() != 0) return;
 
-    if (runtime_context_.rank() != 0) {
-        if (diagnostics_enabled) {
-            synchronize_exception_or_rethrow(
-                runtime_context_.mpi_active(),
-                nullptr,
-                runtime_context_.size(),
-                "Runtime memory telemetry sample publication");
-        }
-        return;
-    }
-
-    const std::uint64_t unavailable_min =
-        std::numeric_limits<std::uint64_t>::max();
-    std::array<std::uint64_t, 4> minima{
-        unavailable_min, unavailable_min,
-        unavailable_min, unavailable_min};
-    std::array<std::uint64_t, 4> maxima{0, 0, 0, 0};
-    std::uint64_t observed_rank_count = 0;
+    MemoryTimelineSample sample{
+        .step = stepper_.current_step(),
+        .scale_factor = stepper_.current_a(),
+        .phase = std::string(phase)};
+    sample.minima.fill(std::numeric_limits<std::uint64_t>::max());
     const std::size_t gathered_ranks =
         gathered_fields.size() / fields_per_rank;
     for (std::size_t rank = 0; rank < gathered_ranks; ++rank) {
-        const std::size_t base = rank * fields_per_rank;
-        const bool available = gathered_fields[base] != 0;
-        if (available) {
-            ++observed_rank_count;
-            minima[0] = std::min(minima[0], gathered_fields[base + 1]);
-            minima[1] = std::min(minima[1], gathered_fields[base + 2]);
-            maxima[0] = std::max(maxima[0], gathered_fields[base + 1]);
-            maxima[1] = std::max(maxima[1], gathered_fields[base + 2]);
+        const std::uint64_t* const fields = &gathered_fields[rank * fields_per_rank];
+        const bool available = fields[0] != 0;
+        if (available) ++sample.observed_rank_count;
+        // The first two fields are the memory of the process.
+        for (std::size_t i = available ? 0 : 2; i < memory_fields.size(); ++i) {
+            sample.minima[i] = std::min(sample.minima[i], fields[i + 1]);
+            sample.maxima[i] = std::max(sample.maxima[i], fields[i + 1]);
         }
-        minima[2] = std::min(minima[2], gathered_fields[base + 3]);
-        minima[3] = std::min(minima[3], gathered_fields[base + 4]);
-        maxima[2] = std::max(maxima[2], gathered_fields[base + 3]);
-        maxima[3] = std::max(maxima[3], gathered_fields[base + 4]);
     }
-    if (observed_rank_count == 0) {
-        minima[0] = 0;
-        minima[1] = 0;
-    }
+    if (sample.observed_rank_count == 0) sample.minima[0] = sample.minima[1] = 0;
 
-    if (operational_milestone) {
-        std::cout << std::setprecision(17);
-        for (std::size_t rank = 0; rank < gathered_ranks; ++rank) {
-            const std::size_t base = rank * fields_per_rank;
-            std::cout
-                << "RUNTIME_MEMORY"
-                << " phase=" << phase
-                << " step=" << current_step_
-                << " scale_factor=" << current_a_
-                << " rank=" << rank
-#if defined(__linux__)
-                << " source=linux_proc_self_status_vmrss_vmhwm"
-#elif defined(__APPLE__)
-                << " source=darwin_mach_task_resident_and_rusage_ru_maxrss"
-#else
-                << " source=unavailable"
-#endif
-                << " available="
-                << (gathered_fields[base] != 0 ? "true" : "false")
-                << " current_rss_bytes=" << gathered_fields[base + 1]
-                << " peak_rss_bytes=" << gathered_fields[base + 2]
-                << " owned_particles=" << gathered_fields[base + 3]
-                << " ghost_particles=" << gathered_fields[base + 4]
-                << '\n';
-        }
-        std::cout
-            << "RUNTIME_MEMORY_AGGREGATE"
-            << " phase=" << phase
-            << " step=" << current_step_
-            << " scale_factor=" << current_a_
-            << " ranks=" << gathered_ranks
-            << " observed_ranks=" << observed_rank_count
-            << " current_rss_bytes_min=" << minima[0]
-            << " current_rss_bytes_max=" << maxima[0]
-            << " peak_rss_bytes_min=" << minima[1]
-            << " peak_rss_bytes_max=" << maxima[1]
-            << " owned_particles_min=" << minima[2]
-            << " owned_particles_max=" << maxima[2]
-            << " ghost_particles_min=" << minima[3]
-            << " ghost_particles_max=" << maxima[3]
-            << '\n';
-        std::cout.flush();
-    }
-
-    if (!diagnostics_enabled) return;
-    std::exception_ptr sample_exception;
-    try {
-        MemoryTimelineSample sample;
-        sample.sequence = checked_size_to_u64(
-            memory_samples_.size(), "Memory timeline sequence");
-        sample.step = checked_size_to_u64(current_step_, "Memory timeline step");
-        sample.scale_factor = current_a_;
-        sample.phase.assign(phase.begin(), phase.end());
-        sample.observed_rank_count = observed_rank_count;
-        sample.current_rss_bytes_min = minima[0];
-        sample.current_rss_bytes_max = maxima[0];
-        sample.peak_rss_bytes_min = minima[1];
-        sample.peak_rss_bytes_max = maxima[1];
-        sample.owned_particles_min = minima[2];
-        sample.owned_particles_max = maxima[2];
-        sample.ghost_particles_min = minima[3];
-        sample.ghost_particles_max = maxima[3];
-        memory_samples_.push_back(std::move(sample));
-    } catch (...) {
-        sample_exception = std::current_exception();
-    }
-    synchronize_exception_or_rethrow(
-        runtime_context_.mpi_active(),
-        sample_exception,
-        runtime_context_.size(),
-        "Runtime memory telemetry sample publication");
+    memory_samples_.push_back(std::move(sample));
 }
 
 void SimulationRunner::write_memory_timeline() const {
@@ -717,235 +241,93 @@ void SimulationRunner::write_memory_timeline() const {
     }
 
     std::ostringstream out;
+    out.exceptions(std::ios::badbit | std::ios::failbit);
+    out.imbue(std::locale::classic());
     out << std::setprecision(17);
     out << "{\n"
         << "  \"schema\": \"hyowon.runtime_memory_timeline\",\n"
-        << "  \"measurement_only\": true,\n"
-#if defined(__linux__)
-        << "  \"rss_source\": \"linux_proc_self_status_vmrss_vmhwm\",\n"
-#elif defined(__APPLE__)
-        << "  \"rss_source\": \"darwin_mach_task_resident_and_rusage_ru_maxrss\",\n"
-#else
-        << "  \"rss_source\": \"unavailable\",\n"
-#endif
+        << "  \"rss_source\": \"" << memory_source << "\",\n"
         << "  \"samples\": [\n";
     for (std::size_t i = 0; i < memory_samples_.size(); ++i) {
         const auto& sample = memory_samples_[i];
-        out << "    {\"sequence\":" << sample.sequence
+        out << "    {\"sequence\":" << i
             << ",\"step\":" << sample.step
             << ",\"scale_factor\":" << sample.scale_factor
-            << ",\"phase\":" << std::quoted(sample.phase)
-            << ",\"observed_rank_count\":" << sample.observed_rank_count
-            << ",\"current_rss_bytes_min\":" << sample.current_rss_bytes_min
-            << ",\"current_rss_bytes_max\":" << sample.current_rss_bytes_max
-            << ",\"peak_rss_bytes_min\":" << sample.peak_rss_bytes_min
-            << ",\"peak_rss_bytes_max\":" << sample.peak_rss_bytes_max
-            << ",\"owned_particles_min\":" << sample.owned_particles_min
-            << ",\"owned_particles_max\":" << sample.owned_particles_max
-            << ",\"ghost_particles_min\":" << sample.ghost_particles_min
-            << ",\"ghost_particles_max\":" << sample.ghost_particles_max
-            << "}";
+            << ",\"phase\":\"" << sample.phase << '"'
+            << ",\"observed_rank_count\":" << sample.observed_rank_count;
+        for (std::size_t field = 0; field < memory_fields.size(); ++field) {
+            out << ",\"" << memory_fields[field] << "_min\":" << sample.minima[field]
+                << ",\"" << memory_fields[field] << "_max\":" << sample.maxima[field];
+        }
+        out << "}";
         if (i + 1 != memory_samples_.size()) out << ',';
         out << '\n';
     }
     out << "  ]\n}\n";
-    io::write_text_durable_atomic(
+    io::publish_text(
         artifact_layout_.diagnostics_directory() / "memory_timeline.json",
         out.str(),
         "runtime memory timeline");
 }
 
 void SimulationRunner::run() {
-    if (current_a_ <= 0.0) {
-        throw std::logic_error(
-            "SimulationRunner::run() called before initialization");
-    }
-    const int initialized_solver_count =
-        (pm_solver_ ? 1 : 0) + (treepm_solver_ ? 1 : 0);
-    if (initialized_solver_count != 1) {
-        throw std::logic_error(
-            "SimulationRunner::run() requires exactly one initialized force solver");
-    }
     write_initial_condition_evidence();
 
     const bool diagnostics_enabled =
         config_.get_validation().write_diagnostics;
-    const bool distributed_timing =
-        runtime_context_.mpi_active() && runtime_context_.size() > 1;
-    const bool lightweight_performance_timing =
-        distributed_timing && !diagnostics_enabled;
+    const int size = runtime_context_.size();
 
-    using TimingClock = std::chrono::steady_clock;
-    using TimingDuration = TimingClock::duration;
-    enum class TimingPhase : std::size_t {
-        ForceRefreshTotal,
-        DomainPartition,
-        GhostExchange,
-        GravitySolve,
-        ForceBalance,
-        SnapshotWrite,
-        RestartWrite,
-        Count,
+    // Printed at the end of a run with several ranks.
+    enum TimingPhase : std::size_t {
+        ForceRefreshTotal, DomainPartition, GhostExchange, GravitySolve,
+        ForceBalance, SnapshotWrite, RestartWrite
     };
-    struct PhaseTimingAccumulator {
-        std::uint64_t sample_count{0};
-        TimingDuration total{};
-        TimingDuration maximum{};
-        bool valid{true};
+    struct PhaseTiming {
+        const char* name;
+        std::uint64_t samples{0};
+        std::chrono::duration<double> total{0.0};
+        std::chrono::duration<double> longest{0.0};
     };
-    constexpr std::size_t timing_phase_count =
-        static_cast<std::size_t>(TimingPhase::Count);
-    static_assert(timing_phase_count == 7);
-    std::array<PhaseTimingAccumulator, timing_phase_count> phase_timings{};
+    constexpr std::size_t phase_count = 7;
+    std::array<PhaseTiming, phase_count> phase_timings{{
+        {"force_refresh_total"}, {"domain_partition"}, {"ghost_exchange"}, {"gravity_solve"},
+        {"force_balance"}, {"snapshot_write"}, {"restart_write"}}};
 
-    const auto record_phase_timing = [&] (
-        TimingPhase phase,
-        TimingDuration elapsed) noexcept {
-        auto& accumulator = phase_timings[static_cast<std::size_t>(phase)];
-        if (!accumulator.valid) return;
-        if (elapsed < TimingDuration::zero()
-            || accumulator.sample_count
-                == std::numeric_limits<std::uint64_t>::max()
-            || elapsed > TimingDuration::max() - accumulator.total) {
-            accumulator.valid = false;
-            return;
-        }
-        ++accumulator.sample_count;
-        accumulator.total += elapsed;
-        if (elapsed > accumulator.maximum) accumulator.maximum = elapsed;
+    const auto timed = [&](TimingPhase phase, auto&& work) {
+        const auto start = std::chrono::steady_clock::now();
+        work();
+        const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+        PhaseTiming& timing = phase_timings[phase];
+        ++timing.samples;
+        timing.total += elapsed;
+        timing.longest = std::max(timing.longest, elapsed);
     };
 
-    const auto report_phase_timings = [&] () noexcept {
-        if (!distributed_timing) return;
-#ifndef COSMO_NBODY_HAS_MPI
-        return;
-#else
-        constexpr std::array<const char*, timing_phase_count> phase_names{
-            "force_refresh_total",
-            "domain_partition",
-            "ghost_exchange",
-            "gravity_solve",
-            "force_balance",
-            "snapshot_write",
-            "restart_write",
-        };
-        constexpr std::array<const char*, timing_phase_count> phase_scopes{
-            "lightweight_mpi_core",
-            "lightweight_mpi_core",
-            "lightweight_mpi_core",
-            "lightweight_mpi_core",
-            "diagnostic_only",
-            "artifact_io",
-            "artifact_io",
-        };
-
-        std::array<std::uint64_t, timing_phase_count> local_counts{};
-        std::array<double, timing_phase_count> local_totals{};
-        std::array<double, timing_phase_count> local_maxima{};
-        std::array<int, timing_phase_count> local_valid{};
-        for (std::size_t i = 0; i < timing_phase_count; ++i) {
-            local_counts[i] = phase_timings[i].sample_count;
-            local_totals[i] = std::chrono::duration<double>(
-                phase_timings[i].total).count();
-            local_maxima[i] = std::chrono::duration<double>(
-                phase_timings[i].maximum).count();
-            local_valid[i] = phase_timings[i].valid
-                && std::isfinite(local_totals[i])
-                && local_totals[i] >= 0.0
-                && std::isfinite(local_maxima[i])
-                && local_maxima[i] >= 0.0
-                ? 1 : 0;
-            if (local_valid[i] == 0) {
-                local_totals[i] = 0.0;
-                local_maxima[i] = 0.0;
-            }
+    const auto report_phase_timings = [&]() noexcept {
+#ifdef HYOWON_HAS_MPI
+        if (size == 1) return;
+        // Total and longest call; the minimum as the maximum of the negated values.
+        std::array<std::array<double, 3>, phase_count> values{};
+        for (std::size_t i = 0; i < phase_count; ++i) {
+            const double total = phase_timings[i].total.count();
+            values[i] = {-total, total, phase_timings[i].longest.count()};
         }
+        const bool root = runtime_context_.rank() == 0;
+        MPI_Reduce(
+            root ? MPI_IN_PLACE : values.data(), values.data(),
+            static_cast<int>(3 * phase_count),
+            MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+        if (!root) return;
 
-        auto count_min = local_counts;
-        auto count_max = local_counts;
-        auto total_min = local_totals;
-        auto total_max = local_totals;
-        auto call_max = local_maxima;
-        auto valid_min = local_valid;
-        const std::uint64_t local_effective_threads =
-            static_cast<std::uint64_t>(runtime_context_.thread_count());
-        const std::uint64_t local_shared_size =
-            static_cast<std::uint64_t>(runtime_context_.local_size());
-        std::uint64_t effective_threads_min = local_effective_threads;
-        std::uint64_t effective_threads_max = local_effective_threads;
-        std::uint64_t shared_size_min = local_shared_size;
-        std::uint64_t shared_size_max = local_shared_size;
-        const int count = static_cast<int>(timing_phase_count);
-        bool reductions_ok = true;
-        reductions_ok &= MPI_Reduce(
-            local_counts.data(), count_min.data(), count,
-            MPI_UINT64_T, MPI_MIN, 0, MPI_COMM_WORLD) == MPI_SUCCESS;
-        reductions_ok &= MPI_Reduce(
-            local_counts.data(), count_max.data(), count,
-            MPI_UINT64_T, MPI_MAX, 0, MPI_COMM_WORLD) == MPI_SUCCESS;
-        reductions_ok &= MPI_Reduce(
-            local_totals.data(), total_min.data(), count,
-            MPI_DOUBLE, MPI_MIN, 0, MPI_COMM_WORLD) == MPI_SUCCESS;
-        reductions_ok &= MPI_Reduce(
-            local_totals.data(), total_max.data(), count,
-            MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD) == MPI_SUCCESS;
-        reductions_ok &= MPI_Reduce(
-            local_maxima.data(), call_max.data(), count,
-            MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD) == MPI_SUCCESS;
-        reductions_ok &= MPI_Reduce(
-            local_valid.data(), valid_min.data(), count,
-            MPI_INT, MPI_MIN, 0, MPI_COMM_WORLD) == MPI_SUCCESS;
-        reductions_ok &= MPI_Reduce(
-            &local_effective_threads, &effective_threads_min, 1,
-            MPI_UINT64_T, MPI_MIN, 0, MPI_COMM_WORLD) == MPI_SUCCESS;
-        reductions_ok &= MPI_Reduce(
-            &local_effective_threads, &effective_threads_max, 1,
-            MPI_UINT64_T, MPI_MAX, 0, MPI_COMM_WORLD) == MPI_SUCCESS;
-        reductions_ok &= MPI_Reduce(
-            &local_shared_size, &shared_size_min, 1,
-            MPI_UINT64_T, MPI_MIN, 0, MPI_COMM_WORLD) == MPI_SUCCESS;
-        reductions_ok &= MPI_Reduce(
-            &local_shared_size, &shared_size_max, 1,
-            MPI_UINT64_T, MPI_MAX, 0, MPI_COMM_WORLD) == MPI_SUCCESS;
-
-        if (!reductions_ok) {
-            if (runtime_context_.rank() == 0) {
-                std::cerr
-                    << "WARNING: runtime phase timing aggregation failed after "
-                       "scientific snapshot publication; timing telemetry is unavailable.\n";
-            }
-            return;
-        }
-        if (runtime_context_.rank() != 0) return;
-
-        std::cout << std::setprecision(17);
-        for (std::size_t i = 0; i < timing_phase_count; ++i) {
-            const bool force_balance_phase =
-                i == static_cast<std::size_t>(TimingPhase::ForceBalance);
-            const bool artifact_io_phase =
-                i == static_cast<std::size_t>(TimingPhase::SnapshotWrite)
-                || i == static_cast<std::size_t>(TimingPhase::RestartWrite);
-            const bool enabled = force_balance_phase
-                ? diagnostics_enabled
-                : artifact_io_phase
-                    ? true
-                    : lightweight_performance_timing;
+        for (std::size_t i = 0; i < phase_count; ++i) {
             std::cout
                 << "RUNTIME_PHASE_TIMING"
-                << " phase=" << phase_names[i]
-                << " scope=" << phase_scopes[i]
-                << " enabled=" << (enabled ? "true" : "false")
-                << " valid=" << (valid_min[i] != 0 ? "true" : "false")
-                << " ranks=" << runtime_context_.size()
-                << " effective_threads_min=" << effective_threads_min
-                << " effective_threads_max=" << effective_threads_max
-                << " shared_local_size_min=" << shared_size_min
-                << " shared_local_size_max=" << shared_size_max
-                << " samples_min=" << count_min[i]
-                << " samples_max=" << count_max[i]
-                << " total_seconds_min_rank=" << total_min[i]
-                << " total_seconds_max_rank=" << total_max[i]
-                << " max_call_seconds=" << call_max[i]
+                << " phase=" << phase_timings[i].name
+                << " ranks=" << size
+                << " samples=" << phase_timings[i].samples
+                << " total_seconds_min_rank=" << 0.0 - values[i][0]
+                << " total_seconds_max_rank=" << values[i][1]
+                << " max_call_seconds=" << values[i][2]
                 << '\n';
         }
         std::cout.flush();
@@ -953,717 +335,348 @@ void SimulationRunner::run() {
     };
 
     record_memory_sample("run_start");
-    std::optional<core::Real> final_force_balance_relative_residual;
-    std::optional<core::Real> max_force_balance_relative_residual;
-    std::uint64_t force_balance_sample_count = 0;
-
-    const auto sample_force_balance = [&] (
-        std::span<const core::Real> acceleration_x,
-        std::span<const core::Real> acceleration_y,
-        std::span<const core::Real> acceleration_z,
-        std::size_t owned) {
-        if (!diagnostics_enabled) return;
-        const auto timing_start = TimingClock::now();
-        const auto diagnostics = compute_runtime_force_balance(
-            particles_,
-            acceleration_x,
-            acceleration_y,
-            acceleration_z,
-            owned,
-            runtime_context_.mpi_active(),
-            runtime_context_.size());
-        record_phase_timing(
-            TimingPhase::ForceBalance,
-            TimingClock::now() - timing_start);
-        final_force_balance_relative_residual = diagnostics.relative_residual;
-        max_force_balance_relative_residual = std::max(
-            max_force_balance_relative_residual.value_or(core::Real{0.0}),
-            diagnostics.relative_residual);
-        if (force_balance_sample_count
-            == std::numeric_limits<std::uint64_t>::max()) {
-            throw std::overflow_error(
-                "Force-balance sample count exceeds uint64 range");
-        }
-        ++force_balance_sample_count;
-    };
+    // Relative residual of each measured force refresh.
+    std::vector<core::Real> force_balance;
+    // Whether the next force refresh, and the step it completes, are measured.
+    bool sample_due = diagnostics_enabled;
 
     if (runtime_context_.rank() == 0) {
         std::cout << "Starting KDK leapfrog loop (ranks "
                   << runtime_context_.size()
                   << ", threads/rank "
                   << runtime_context_.thread_count() << ")...\n";
-        if (!diagnostics_enabled) {
-            std::cout
-                << "Memory-saving mode: in-run Layzer-Irvine workspace disabled; "
-                   "inspect written snapshots offline when needed.\n";
-        }
         std::cout.flush();
     }
 
-    struct ForcePotentialSample {
-        core::Real scale_factor{0.0};
-        gravity::PMForceDiagnostics diagnostics{};
-    };
-    std::optional<ForcePotentialSample> latest_force_potential;
-
-    auto force_func = [&] (
-        std::span<const core::Real>,
-        std::span<const core::Real>,
-        std::span<const core::Real>,
-        std::span<const core::Real>,
-        std::span<core::Real>,
-        std::span<core::Real>,
-        std::span<core::Real>,
-        core::Real force_scale_factor) {
-        latest_force_potential.reset();
-        record_memory_sample("force_entry");
-        const auto force_refresh_start = lightweight_performance_timing
-            ? TimingClock::now()
-            : TimingClock::time_point{};
-        const auto finish_force = [&] () {
-            if (lightweight_performance_timing) {
-                record_phase_timing(
-                    TimingPhase::ForceRefreshTotal,
-                    TimingClock::now() - force_refresh_start);
-            }
-            record_memory_sample("post_force");
-        };
-
+    // Of the last force refresh, if it was sampled.
+    std::optional<gravity::PMEnergies> treepm_long_range;
+    const auto refresh_force = [&] {
+        // Free the last tree before migration and the meshes need memory.
+        if (treepm_solver_) treepm_solver_->retire_consumed_tree();
         if (runtime_context_.mpi_active()) {
-            particles_.clear_ghosts();
-            if (lightweight_performance_timing) {
-                const auto timing_start = TimingClock::now();
+            timed(DomainPartition, [&] {
                 domain_decomp_.partition_domain(particles_);
-                record_phase_timing(
-                    TimingPhase::DomainPartition,
-                    TimingClock::now() - timing_start);
-            } else {
-                domain_decomp_.partition_domain(particles_);
-            }
+            });
             record_memory_sample("post_partition");
-            if (lightweight_performance_timing) {
-                const auto timing_start = TimingClock::now();
-                domain_decomp_.exchange_ghosts(
-                    particles_, required_ghost_width());
-                record_phase_timing(
-                    TimingPhase::GhostExchange,
-                    TimingClock::now() - timing_start);
-            } else {
-                domain_decomp_.exchange_ghosts(
-                    particles_, required_ghost_width());
-            }
+            timed(GhostExchange, [&] {
+                domain_decomp_.exchange_ghosts(particles_, required_ghost_width());
+            });
             record_memory_sample("post_ghost_exchange");
         }
 
-        auto ax = particles_.mutable_accelerations_x();
-        auto ay = particles_.mutable_accelerations_y();
-        auto az = particles_.mutable_accelerations_z();
-        const std::size_t owned = particles_.num_owned_particles();
-        if (pm_solver_) {
-            if (runtime_context_.mpi_active()) {
-#ifdef COSMO_NBODY_HAS_OPENMP
-                #pragma omp parallel for schedule(static) \
-                    if(should_use_host_parallel_team(owned))
-#endif
-                for (std::size_t i = 0; i < owned; ++i) {
-                    ax[i] = 0.0;
-                    ay[i] = 0.0;
-                    az[i] = 0.0;
-                }
+        timed(GravitySolve, [&] {
+            if (treepm_solver_) {
+                treepm_long_range = treepm_solver_->compute_forces(particles_, sample_due);
+                return;
             }
-            const auto timing_start = lightweight_performance_timing
-                ? TimingClock::now()
-                : TimingClock::time_point{};
-            // Keep the force-produced real-space potential alive for the
-            // synchronized post-K2 force-energy measurement. Requesting the old
-            // inline energy scalar can consume that field in distributed PM.
-            auto pm_diagnostics = pm_solver_->compute_forces(
-                particles_.get_positions_x().first(owned),
-                particles_.get_positions_y().first(owned),
-                particles_.get_positions_z().first(owned),
+            // The solver adds to the accelerations. The integrator has set them
+            // to zero, and rows that migration adds are zero as well.
+            pm_solver_->compute_forces_in_place(
+                particles_.get_positions_x(),
+                particles_.get_positions_y(),
+                particles_.get_positions_z(),
                 particles_.get_uniform_mass().has_value()
                     ? std::span<const core::Real>{}
-                    : particles_.get_masses().first(owned),
+                    : particles_.get_masses(),
                 particles_.get_uniform_mass(),
-                ax.first(owned),
-                ay.first(owned),
-                az.first(owned),
-                false);
-            if (lightweight_performance_timing) {
-                record_phase_timing(
-                    TimingPhase::GravitySolve,
-                    TimingClock::now() - timing_start);
-            }
-            if (pm_diagnostics.has_value()) {
-                throw std::logic_error(
-                    "Pure-PM no-collection force path unexpectedly returned energy diagnostics");
-            }
-            sample_force_balance(ax, ay, az, owned);
-            finish_force();
-            return;
+                particles_.get_accelerations_x(),
+                particles_.get_accelerations_y(),
+                particles_.get_accelerations_z(),
+                false,
+                &pm_deposition_workspace_);
+        });
+        if (sample_due) {
+            timed(ForceBalance, [&] {
+                force_balance.push_back(compute_runtime_force_balance(particles_, size));
+            });
         }
-        if (treepm_solver_) {
-            const auto timing_start = lightweight_performance_timing
-                ? TimingClock::now()
-                : TimingClock::time_point{};
-            treepm_solver_->compute_forces(particles_);
-            if (lightweight_performance_timing) {
-                record_phase_timing(
-                    TimingPhase::GravitySolve,
-                    TimingClock::now() - timing_start);
-            }
-            if (treepm_solver_->last_pm_diagnostics().has_value()) {
-                latest_force_potential = ForcePotentialSample{
-                    force_scale_factor,
-                    *treepm_solver_->last_pm_diagnostics()};
-            }
-            const std::size_t current_owned = particles_.num_owned_particles();
-            sample_force_balance(
-                particles_.get_accelerations_x().first(current_owned),
-                particles_.get_accelerations_y().first(current_owned),
-                particles_.get_accelerations_z().first(current_owned),
-                current_owned);
-            finish_force();
-            return;
-        }
-        throw std::logic_error(
-            "SimulationRunner has no configured gravity solver");
+    };
+    const auto force_func = [&] {
+        record_memory_sample("force_entry");
+        timed(ForceRefreshTotal, refresh_force);
+        record_memory_sample("post_force");
     };
 
-    const core::Real a_start =
-        1.0 / (1.0 + config_.get_time().z_start);
-    const core::Real a_end =
-        1.0 / (1.0 + config_.get_time().z_final);
-
     time::LeapfrogIntegrator integrator(
-        particles_, drift_kick_, force_func, config_.get_box().L,
-        runtime_context_.mpi_active() ? runtime_context_.size() : 1);
-    time::TimeStepper stepper(
-        a_start, a_end, config_.get_time().delta_ln_a,
-        config_.get_output().snapshot_scale_factors);
-    if (resumed_from_restart_) {
-        stepper.restore_state(current_step_, current_a_);
-    } else {
-        current_step_ = 0;
-    }
+        particles_, drift_kick_, force_func, config_.get_box().L, size);
 
     std::unique_ptr<validation::ConservationChecks> conservation;
     validation::ConservationState li_state;
-    validation::ForceEnergyWorkState force_energy_work_state;
-    core::Real max_li_ratio = 0.0;
-    bool li_ratio_undefined = false;
-    std::uint64_t li_sample_count = 0;
-    std::uint64_t li_finite_sample_count = 0;
-    std::optional<validation::LayzerIrvineSampleRecord> max_li_sample;
-    std::vector<validation::LayzerIrvineSampleRecord> li_samples;
-    const bool collect_layzer_irvine = diagnostics_enabled;
-    const bool collect_force_energy_work =
-        collect_layzer_irvine && static_cast<bool>(pm_solver_);
+    std::vector<validation::LayzerIrvineSampleRecord> li_samples; // on rank 0
 
-    struct PurePMEndpointDiagnostic {
-        core::Real scale_factor{0.0};
-        gravity::PMPostForceEnergyDiagnostics pm{};
-        core::Real cic_self_energy_physical{0.0};
-        validation::ForceEnergyWorkPoint work{};
-    };
-    std::optional<PurePMEndpointDiagnostic> latest_pure_pm_endpoint;
-
-    const auto capture_pure_pm_endpoint = [&] (core::Real scale_factor) {
-        latest_pure_pm_endpoint.reset();
-        if (!collect_force_energy_work) return;
-        if (!conservation || !pm_solver_) {
-            throw std::logic_error(
-                "Pure-PM force-energy endpoint requested without initialized diagnostics");
-        }
-        const std::size_t owned = particles_.num_owned_particles();
-        const auto explicit_masses = particles_.get_uniform_mass().has_value()
-            ? std::span<const core::Real>{}
-            : particles_.get_masses().first(owned);
-        const auto pm = pm_solver_->measure_post_force_energy_diagnostics(
-            particles_.get_positions_x().first(owned),
-            particles_.get_positions_y().first(owned),
-            particles_.get_positions_z().first(owned),
-            explicit_masses,
-            particles_.get_uniform_mass(),
-            particles_.get_momenta_x().first(owned),
-            particles_.get_momenta_y().first(owned),
-            particles_.get_momenta_z().first(owned));
-
-        const core::Real self_physical =
-            pm.cic_self_energy_comoving.has_value()
-            ? *pm.cic_self_energy_comoving / scale_factor
-            : conservation->compute_cic_self_energy(particles_, scale_factor);
-        const core::Real self_directional =
-            pm.directional_cic_self_energy_comoving.has_value()
-            ? *pm.directional_cic_self_energy_comoving
-            : conservation->compute_cic_self_energy_momentum_directional_comoving(
-                  particles_);
-        if (!std::isfinite(self_physical)
-            || !std::isfinite(self_directional)) {
-            throw std::overflow_error(
-                "Pure-PM self-energy endpoint diagnostic is non-finite");
-        }
-
-        const core::Real momentum_force =
-            conservation->compute_momentum_force_contraction(particles_);
-        const auto work = validation::make_force_energy_work_point(
-            scale_factor,
-            cosmo_model_.H(scale_factor),
-            momentum_force,
-            pm.directional_potential_energy_comoving,
-            self_directional);
-        latest_pure_pm_endpoint = PurePMEndpointDiagnostic{
-            scale_factor,
-            pm,
-            self_physical,
-            work};
-    };
-
-    struct PotentialDiagnosticSample {
-        core::Real raw{0.0};
+    struct EndpointDiagnostic {
+        core::Real potential{0.0}; // with the CIC self-energy
         core::Real self{0.0};
-        bool reused_force_potential{false};
+        validation::ForceEnergyWorkPoint work{}; // pure PM only
     };
-    const auto evaluate_potential_diagnostic = [&] (
-        core::Real scale_factor) -> PotentialDiagnosticSample {
-        if (!conservation) {
-            throw std::logic_error(
-                "Layzer-Irvine potential diagnostic requested without conservation state");
+    // Follows the force refresh of the endpoint, which left the potential on the
+    // mesh and, for TreePM, the long-range energy and the tree.
+    const auto measure_endpoint = [&](core::Real scale_factor) {
+        EndpointDiagnostic endpoint;
+        if (pm_solver_) {
+            const auto pm = pm_solver_->measure_post_force_energy_diagnostics_in_place(
+                particles_.get_positions_x(),
+                particles_.get_positions_y(),
+                particles_.get_positions_z(),
+                particles_.get_uniform_mass().has_value()
+                    ? std::span<const core::Real>{}
+                    : particles_.get_masses(),
+                particles_.get_uniform_mass(),
+                particles_.get_momenta_x(),
+                particles_.get_momenta_y(),
+                particles_.get_momenta_z());
+            endpoint.potential = pm.potential_energy_comoving / scale_factor;
+            endpoint.self = pm.cic_self_energy_comoving / scale_factor;
+            const core::Real momentum_force =
+                conservation->compute_momentum_force_contraction(particles_);
+            endpoint.work = validation::make_force_energy_work_point(
+                scale_factor,
+                cosmo_model_.H(scale_factor),
+                momentum_force,
+                pm.directional_potential_energy_comoving,
+                pm.directional_cic_self_energy_comoving);
+        } else {
+            endpoint.potential =
+                treepm_long_range->potential_energy_comoving / scale_factor
+                + conservation->compute_treepm_short_potential_energy(
+                    particles_, treepm_solver_->last_force_tree(), scale_factor);
+            endpoint.self = treepm_long_range->cic_self_energy_comoving / scale_factor;
         }
-        const bool reusable_pure_pm = latest_pure_pm_endpoint.has_value()
-            && latest_pure_pm_endpoint->scale_factor == scale_factor;
-        if (reusable_pure_pm) {
-            const core::Real raw =
-                latest_pure_pm_endpoint->pm.potential_energy_comoving
-                / scale_factor;
-            const core::Real self =
-                latest_pure_pm_endpoint->cic_self_energy_physical;
-            if (!std::isfinite(raw) || !std::isfinite(self)) {
-                throw std::overflow_error(
-                    "Layzer-Irvine pure-PM endpoint energy is non-finite");
-            }
-            return PotentialDiagnosticSample{raw, self, true};
-        }
-
-        const bool reusable = latest_force_potential.has_value()
-            && latest_force_potential->scale_factor == scale_factor;
-        if (reusable) {
-            core::Real raw =
-                latest_force_potential->diagnostics.potential_energy_comoving
-                / scale_factor;
-            if (treepm_solver_) {
-                raw += conservation->compute_treepm_short_potential_energy(
-                    particles_,
-                    treepm_solver_->last_force_tree(),
-                    scale_factor);
-            }
-            const core::Real self =
-                latest_force_potential->diagnostics.cic_self_energy_comoving
-                    .has_value()
-                ? *latest_force_potential->diagnostics.cic_self_energy_comoving
-                    / scale_factor
-                : conservation->compute_cic_self_energy(
-                      particles_, scale_factor);
-            if (!std::isfinite(raw) || !std::isfinite(self)) {
-                throw std::overflow_error(
-                    "Layzer-Irvine force-produced potential diagnostic is non-finite");
-            }
-            return PotentialDiagnosticSample{raw, self, true};
-        }
-
-        const core::Real raw = conservation->compute_potential_energy(
-            particles_,
-            scale_factor,
-            treepm_solver_ ? &treepm_solver_->last_force_tree() : nullptr);
-        const core::Real self = conservation->compute_cic_self_energy(
-            particles_, scale_factor);
-        return PotentialDiagnosticSample{raw, self, false};
+        return endpoint;
     };
 
-    if (collect_layzer_irvine) {
-        std::exception_ptr diagnostic_setup_exception;
-        try {
-            if (current_step_ > stepper.num_steps()) {
-                throw std::logic_error(
-                    "Current step exceeds the materialized TimeStepper schedule");
-            }
+    const std::uint64_t diagnostics_cadence = config_.get_validation().cadence_steps;
+    if (diagnostics_enabled) {
+        run_mpi_stage(size, "Layzer-Irvine diagnostic storage setup", [&] {
             if (runtime_context_.rank() == 0) {
-                li_samples.reserve(stepper.num_steps() - current_step_);
+                // At most the multiples of the cadence and the last step.
+                li_samples.reserve(
+                    (stepper_.num_steps() - stepper_.current_step()) / diagnostics_cadence + 2);
             }
             conservation =
-                std::make_unique<validation::ConservationChecks>(config_);
-        } catch (...) {
-            diagnostic_setup_exception = std::current_exception();
-        }
-        synchronize_exception_or_rethrow(
-            runtime_context_.mpi_active(),
-            diagnostic_setup_exception,
-            runtime_context_.size(),
-            "Layzer-Irvine diagnostic storage setup");
+                std::make_unique<validation::ConservationChecks>(config_, size);
+        });
 
-        if (!runtime_context_.mpi_active()) {
-            record_memory_sample("before_self_kernel");
-            conservation->prepare_cic_self_kernel();
-            record_memory_sample("after_self_kernel");
-        }
-        if (pm_solver_ || treepm_solver_) {
-            integrator.ensure_force_at(current_a_);
-        }
-        if (collect_force_energy_work) {
-            capture_pure_pm_endpoint(current_a_);
-        }
-        const PotentialDiagnosticSample initial_potential =
-            evaluate_potential_diagnostic(current_a_);
-        const core::Real W0 =
-            initial_potential.raw - initial_potential.self;
+        const core::Real a = stepper_.current_a();
+        integrator.ensure_force_at(a);
+        const EndpointDiagnostic initial = measure_endpoint(a);
         conservation->reset_state(
-            particles_, current_a_, W0, li_state);
-        if (collect_force_energy_work) {
-            if (!latest_pure_pm_endpoint.has_value()) {
-                throw std::logic_error(
-                    "Initial pure-PM force-energy endpoint was not captured");
-            }
-            validation::reset_force_energy_work_state(
-                latest_pure_pm_endpoint->work,
-                force_energy_work_state);
+            particles_, a, initial.potential - initial.self, li_state);
+        if (pm_solver_) {
+            li_state.sample.force_energy_work =
+                validation::ForceEnergyWorkIntervalRecord{.end = initial.work};
         }
-        last_layzer_irvine_max_ratio_ = 0.0;
-    } else {
-        last_layzer_irvine_max_ratio_ =
-            std::numeric_limits<core::Real>::quiet_NaN();
     }
 
     const auto& snapshot_targets =
         config_.get_output().snapshot_scale_factors;
     std::size_t next_snapshot_index = 0;
     while (next_snapshot_index < snapshot_targets.size()
-           && snapshot_targets[next_snapshot_index] <= current_a_) {
+           && snapshot_targets[next_snapshot_index] <= stepper_.current_a()) {
         ++next_snapshot_index;
     }
 
     bool final_snapshot_written = false;
     const std::uint64_t restart_cadence =
         config_.get_output().restart_cadence_steps;
-
-    while (const auto step = stepper.next_step()) {
-        latest_force_potential.reset();
-        latest_pure_pm_endpoint.reset();
-        integrator.step(*step);
-        current_a_ = step->a_end();
-        current_step_ = stepper.current_step();
-        if (collect_force_energy_work) {
-            capture_pure_pm_endpoint(current_a_);
-        }
-
-        auto step_drift = integrator.last_step_max_drift_displacement();
-        int local_invalid = step_drift.has_value() ? 0 : 1;
-        core::Real global_step_drift = step_drift.value_or(0.0);
-        if (runtime_context_.mpi_active()) {
-#ifdef COSMO_NBODY_HAS_MPI
-            int global_invalid = 0;
-            core::Real reduced_step_drift = 0.0;
-            const int validity_status = MPI_Allreduce(
-                &local_invalid, &global_invalid, 1, MPI_INT,
-                MPI_MAX, MPI_COMM_WORLD);
-            const int displacement_status = MPI_Allreduce(
-                &global_step_drift, &reduced_step_drift, 1, MPI_DOUBLE,
-                MPI_MAX, MPI_COMM_WORLD);
-            if (validity_status != MPI_SUCCESS
-                || displacement_status != MPI_SUCCESS) {
-                throw std::runtime_error(
-                    "Per-step drift diagnostic MPI reduction failed");
-            }
-            local_invalid = global_invalid;
-            global_step_drift = reduced_step_drift;
-#else
-            throw std::logic_error("MPI active state in non-MPI build");
+    // Near the particle lattice its periodic images distort the force. The
+    // compensation amplifies them on a mesh of N cells and on every mesh that does
+    // not divide N. Without it the force is worse than on a mesh of N cells up to
+    // 1.75 cells per spacing. The note measures nothing in this run.
+    const std::uint64_t lattice = config_.get_box().N, mesh = config_.get_box().N_mesh;
+    const bool deconvolve = config_.get_gravity().deconvolve_cic;
+    if (runtime_context_.rank() == 0
+        && config_.solver_kind() == config::SolverKind::PM
+        && (deconvolve ? mesh == lattice || lattice % mesh != 0
+                       : lattice < mesh && 4 * mesh < 7 * lattice)) {
+        std::cout << "NOTE: near the initial particle lattice, images of the lattice can cause "
+                     "large force errors on this mesh with gravity.deconvolve_cic = "
+                  << (deconvolve ? "true" : "false")
+                  << ". See \"Force accuracy on a lattice start\" in the user guide.\n";
+    }
+    // The permission can stay in a configuration by mistake, so its runs name it.
+    if (runtime_context_.rank() == 0 && config_.get_gravity().allow_amplified_lattice_images) {
+        std::cout << "NOTE: gravity.allow_amplified_lattice_images = true "
+                  << (config_.lattice_start_needs_permission()
+                          ? "permits a start next to the particle lattice with these settings.\n"
+                          : "has no effect in this run.\n");
+    }
+#ifdef HYOWON_HAS_FFTW_MPI
+    if (runtime_context_.rank() == 0 && config_.get_runtime().mpi_enabled
+        && config::uses_file_backed_scratch(config_.get_memory_policy().evolution_scratch_mode)) {
+        std::cout << "NOTE: memory.evolution_scratch_mode = \"disk\" has no effect with FFTW-MPI: "
+                     "its slabs stay in memory.\n";
+    }
 #endif
+    if (restart_cadence == 0 && runtime_context_.rank() == 0) {
+        std::cout << "Periodic checkpoints disabled (output.restart_cadence_steps = 0).\n";
+        if (config_.get_memory_policy().low_memory_checkpoints) {
+            std::cout << "NOTE: memory.low_memory_checkpoints = true has no effect without checkpoints.\n";
         }
-        if (local_invalid != 0 || !std::isfinite(global_step_drift)) {
-            step_drift_measurement_invalid_ = true;
-            max_step_drift_displacement_.reset();
-        } else if (!step_drift_measurement_invalid_) {
-            max_step_drift_displacement_ = std::max(
-                max_step_drift_displacement_.value_or(0.0),
-                global_step_drift);
+    }
+
+    while (const auto step = stepper_.next_step()) {
+        // From here on the epoch and the number of the end of this step. The
+        // number counts from the start of the run, so a restarted run samples
+        // the same steps.
+        const core::Real current_a = stepper_.current_a();
+        const std::size_t current_step = stepper_.current_step();
+        const bool last_step = current_step == stepper_.num_steps();
+        sample_due = diagnostics_enabled
+            && (current_step % diagnostics_cadence == 0 || last_step);
+        core::Real step_drift = integrator.step(*step);
+
+#ifdef HYOWON_HAS_MPI
+        if (size > 1) {
+            MPI_Allreduce(
+                MPI_IN_PLACE, &step_drift, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        }
+#endif
+        if (!peak_drift_ || step_drift > peak_drift_->value) {
+            peak_drift_ = PeakDrift{step_drift, current_a, current_step};
         }
 
-        std::optional<core::Real> W;
-        std::optional<core::Real> li_ratio;
-        if (collect_layzer_irvine) {
-            const PotentialDiagnosticSample potential =
-                evaluate_potential_diagnostic(current_a_);
-            const core::Real W_raw = potential.raw;
-            const core::Real W_self = potential.self;
-            W = W_raw - W_self;
-            const core::Real previous_a = li_state.a_prev;
-            const core::Real source_start = li_state.source_prev;
-            const core::Real residual =
-                conservation->evaluate_layzer_irvine(
-                    particles_, current_a_, *W, li_state);
-            li_ratio = validation::layzer_irvine_ratio(
-                residual, li_state.last_kinetic, *W);
-
-            if (li_sample_count
-                == std::numeric_limits<std::uint64_t>::max()) {
-                throw std::overflow_error(
-                    "Layzer-Irvine sample count exceeds uint64 range");
-            }
-            ++li_sample_count;
-
-            validation::LayzerIrvineSampleRecord sample;
-            sample.step = static_cast<std::uint64_t>(current_step_);
-            sample.scale_factor_start = previous_a;
-            sample.scale_factor_end = current_a_;
-            sample.delta_ln_a =
-                stable_layzer_irvine_log_interval(current_a_, previous_a);
-            sample.kinetic_energy = li_state.last_kinetic;
-            sample.potential_energy_raw = W_raw;
-            sample.cic_self_energy = W_self;
-            sample.potential_energy_pair = *W;
-            sample.initial_energy = li_state.initial_E;
-            sample.source_start = source_start;
-            sample.source = li_state.last_source;
-            sample.integrated_source = li_state.integrated_source;
-            sample.integrated_source_compensation =
-                li_state.integrated_source_compensation;
-            sample.residual = residual;
-            sample.ratio = li_ratio;
-            sample.reused_force_potential = potential.reused_force_potential;
-            if (collect_force_energy_work) {
-                if (!latest_pure_pm_endpoint.has_value()) {
-                    throw std::logic_error(
-                        "Pure-PM force-energy endpoint is unavailable after K2");
-                }
-                const auto work_start = force_energy_work_state.previous;
-                validation::update_force_energy_work_state(
-                    latest_pure_pm_endpoint->work,
-                    sample.delta_ln_a,
-                    force_energy_work_state);
-                sample.force_energy_work =
-                    validation::ForceEnergyWorkIntervalRecord{
-                        work_start,
-                        latest_pure_pm_endpoint->work,
-                        force_energy_work_state.integrated_work,
-                        force_energy_work_state.integrated_work_compensation,
-                        validation::force_energy_closure_residual(
-                            residual, force_energy_work_state)};
+        if (sample_due) {
+            const EndpointDiagnostic endpoint = measure_endpoint(current_a);
+            conservation->evaluate_layzer_irvine(
+                particles_, current_a, endpoint.potential, endpoint.self, li_state);
+            auto& sample = li_state.sample;
+            sample.step = current_step;
+            if (pm_solver_) {
+                validation::update_force_energy_work(
+                    endpoint.work, sample.delta_ln_a, sample.residual,
+                    *sample.force_energy_work);
             }
             if (runtime_context_.rank() == 0) {
                 li_samples.push_back(sample);
             }
-
-            if (li_ratio.has_value()) {
-                if (li_finite_sample_count
-                    == std::numeric_limits<std::uint64_t>::max()) {
-                    throw std::overflow_error(
-                        "Finite Layzer-Irvine sample count exceeds uint64 range");
-                }
-                ++li_finite_sample_count;
-                if (!max_li_sample.has_value()
-                    || *li_ratio > max_li_ratio) {
-                    max_li_ratio = *li_ratio;
-                    max_li_sample = sample;
-                }
-            } else {
-                li_ratio_undefined = true;
-            }
         }
 
-        if (current_step_ % 10 == 0 && runtime_context_.rank() == 0) {
-            std::cout << "Step " << current_step_
-                      << " | a = " << std::fixed
-                      << std::setprecision(4) << current_a_
-                      << " | z = " << (1.0 / current_a_ - 1.0);
-            if (collect_layzer_irvine) {
-                const core::Real K = li_state.last_kinetic;
-                std::cout << " | K = " << std::scientific
-                          << std::setprecision(3) << K
-                          << " W = " << *W
-                          << " | LI |resid|/max(|K|,|W|) = ";
-                if (li_ratio.has_value()) {
-                    std::cout << *li_ratio;
-                } else {
-                    std::cout
-                        << "undefined(nonzero residual with vanishing energy scale)";
-                }
+        if (current_step % 10 == 0 && runtime_context_.rank() == 0) {
+            // A stream of its own keeps the short numbers out of the other lines.
+            std::ostringstream progress;
+            progress << "Step " << current_step
+                     << " | a = " << std::fixed
+                     << std::setprecision(4) << current_a
+                     << " | z = " << (1.0 / current_a - 1.0);
+            if (sample_due) {
+                const auto& sample = li_state.sample;
+                progress << " | K = " << std::scientific
+                         << std::setprecision(3) << sample.kinetic_energy
+                         << " W = " << sample.potential_energy_pair
+                         << " | LI |resid|/max(|K|,|W|) = " << sample.ratio;
             }
-            std::cout << std::fixed << std::endl;
+            std::cout << progress.str() << std::endl;
         }
 
-        if (next_snapshot_index < snapshot_targets.size()
-            && current_a_ == snapshot_targets[next_snapshot_index]) {
-            const auto timing_start = distributed_timing
-                ? TimingClock::now()
-                : TimingClock::time_point{};
-            write_snapshot_collective(
-                current_a_, checked_snapshot_index(next_snapshot_index));
-            if (distributed_timing) {
-                record_phase_timing(
-                    TimingPhase::SnapshotWrite,
-                    TimingClock::now() - timing_start);
+        const bool snapshot_due = next_snapshot_index < snapshot_targets.size()
+            && current_a == snapshot_targets[next_snapshot_index];
+        const bool checkpoint_due = restart_cadence > 0 && current_step % restart_cadence == 0;
+        // Endpoint diagnostics have consumed the potential. The next kick
+        // only needs the accelerations, which stay in the particle store.
+        if (snapshot_due || last_step
+            || (checkpoint_due && config_.get_memory_policy().low_memory_checkpoints)) {
+            if (pm_solver_) {
+                pm_deposition_workspace_.release();
+                pm_solver_->retire_output_grids();
             }
+        }
+        if (snapshot_due) {
+            timed(SnapshotWrite, [&] {
+                write_snapshot_collective(static_cast<int>(next_snapshot_index));
+            });
             record_memory_sample("post_snapshot");
-            if (current_a_ == a_end) {
-                final_snapshot_written = true;
-            }
+            final_snapshot_written = last_step;
             ++next_snapshot_index;
         }
 
-        if (restart_cadence > 0
-            && static_cast<std::uint64_t>(current_step_)
-                % restart_cadence == 0) {
-            const auto timing_start = distributed_timing
-                ? TimingClock::now()
-                : TimingClock::time_point{};
-            write_restart_collective(stepper);
-            if (distributed_timing) {
-                record_phase_timing(
-                    TimingPhase::RestartWrite,
-                    TimingClock::now() - timing_start);
-            }
+        if (checkpoint_due) {
+            timed(RestartWrite, [&] {
+                io::write_restart_checkpoint_collective(
+                    config_, particles_, stepper_, artifact_layout_.restart_base_path(),
+                    runtime_context_.rank(), size);
+            });
             record_memory_sample("post_restart_checkpoint");
         }
     }
 
-    if (collect_layzer_irvine) {
-        if (li_sample_count == 0) {
-            last_layzer_irvine_max_ratio_ =
-                std::numeric_limits<core::Real>::quiet_NaN();
-            if (runtime_context_.rank() == 0) {
-                std::cout
-                    << "Layzer-Irvine measurement unavailable: no "
-                       "post-initialization evolution step contributed a sample.\n";
-            }
-        } else if (li_ratio_undefined) {
-            last_layzer_irvine_max_ratio_ =
-                std::numeric_limits<core::Real>::infinity();
-            if (runtime_context_.rank() == 0) {
-                std::cout
-                    << "Layzer-Irvine ratio became undefined because both |K| and "
-                       "|W| vanished while the residual remained nonzero.\n"
-                    << "WARNING: inspect "
-                    << artifact_layout_.layzer_irvine_timeline_path().string()
-                    << " before interpretation.\n";
-            }
+    // Of the measured steps; missing if there was none.
+    std::optional<core::Real> li_max_ratio;
+    if (diagnostics_enabled && runtime_context_.rank() == 0) {
+        if (li_samples.empty()) {
+            std::cout
+                << "Layzer-Irvine measurement unavailable: no "
+                   "post-initialization evolution step contributed a sample.\n";
         } else {
-            last_layzer_irvine_max_ratio_ = max_li_ratio;
-            if (runtime_context_.rank() == 0) {
-                std::cout
-                    << "Layzer-Irvine max |residual|/max(|K|,|W|) over run = "
-                    << std::scientific << max_li_ratio
-                    << " from " << li_sample_count << " samples";
-                if (max_li_sample.has_value()) {
-                    std::cout << " at step " << max_li_sample->step
-                              << " (a=" << max_li_sample->scale_factor_end << ")";
-                }
-                std::cout
-                    << " (measurement only; no universal single-run threshold)\n";
-            }
+            const auto& largest = *std::max_element(
+                li_samples.begin(), li_samples.end(),
+                [](const auto& a, const auto& b) { return a.ratio < b.ratio; });
+            li_max_ratio = largest.ratio;
+            std::cout
+                << "Layzer-Irvine max |residual|/max(|K|,|W|) over current execution segment = "
+                << largest.ratio
+                << " from " << li_samples.size() << " samples at step "
+                << largest.step
+                << " (a=" << largest.scale_factor_end << ")\n";
         }
-    } else if (diagnostics_enabled) {
-        last_layzer_irvine_max_ratio_ =
-            std::numeric_limits<core::Real>::quiet_NaN();
     }
 
     if (runtime_context_.rank() == 0) {
-        if (force_balance_sample_count > 0) {
+        if (diagnostics_enabled) {
             std::cout
                 << "Force-balance residual over current execution segment: final = "
-                << std::scientific
-                << *final_force_balance_relative_residual
-                << ", max = " << *max_force_balance_relative_residual
-                << ", samples = " << force_balance_sample_count
-                << " (instantaneous measurement only)\n";
-        } else if (diagnostics_enabled) {
-            std::cout
-                << "Force-balance diagnostic unavailable: no force solve "
-                   "occurred in this execution segment.\n";
+                << force_balance.back()
+                << ", max = " << *std::max_element(force_balance.begin(), force_balance.end())
+                << ", samples = " << force_balance.size() << '\n';
         }
 
-        if (max_step_drift_displacement_.has_value()) {
+        if (peak_drift_) {
             std::cout
-                << "Peak exact KDK drift over current execution segment = "
-                << std::scientific << *max_step_drift_displacement_
+                << "Peak pre-wrap KDK drift over current execution segment = "
+                << peak_drift_->value
                 << " Mpc/h; /mean-spacing = "
-                << *max_step_drift_displacement_ / config_.d_mean()
+                << peak_drift_->value / config_.d_mean()
                 << "; /PM-cell = "
-                << *max_step_drift_displacement_
+                << peak_drift_->value
                     / (config_.get_box().L / config_.get_box().N_mesh)
-                << std::fixed
-                << " (diagnostic only; not a timestep controller)\n";
-        } else {
-            std::cout
-                << "Exact KDK drift diagnostic unavailable for this execution "
-                   "segment; no zero-valued proxy was recorded.\n";
+                << '\n';
         }
     }
-
-    std::exception_ptr li_timeline_exception;
-    if (diagnostics_enabled && runtime_context_.rank() == 0) {
-        try {
-            validation::write_layzer_irvine_timeline_atomic(
-                li_samples, artifact_layout_.layzer_irvine_timeline_path());
-        } catch (...) {
-            li_timeline_exception = std::current_exception();
-        }
-    }
-    synchronize_exception_or_rethrow(
-        runtime_context_.mpi_active(),
-        li_timeline_exception,
-        runtime_context_.size(),
-        "Layzer-Irvine timeline publication");
 
     if (!final_snapshot_written) {
-        const auto timing_start = distributed_timing
-            ? TimingClock::now()
-            : TimingClock::time_point{};
         const std::size_t final_snapshot_index = next_snapshot_index > 0
-                && snapshot_targets[next_snapshot_index - 1] == current_a_
+                && snapshot_targets[next_snapshot_index - 1] == stepper_.current_a()
             ? next_snapshot_index - 1 : next_snapshot_index;
-        write_snapshot_collective(
-            current_a_, checked_snapshot_index(final_snapshot_index));
-        if (distributed_timing) {
-            record_phase_timing(
-                TimingPhase::SnapshotWrite,
-                TimingClock::now() - timing_start);
-        }
+        timed(SnapshotWrite, [&] {
+            write_snapshot_collective(static_cast<int>(final_snapshot_index));
+        });
         record_memory_sample("post_snapshot");
     }
+
+    // The timeline is a diagnostic product. It is written after the final
+    // snapshot so that a failure to write it (disk full, quota) cannot cost
+    // the science output. The failure is still agreed across the ranks and
+    // rethrown.
+    run_mpi_stage(size, "Layzer-Irvine timeline publication", [&] {
+        if (diagnostics_enabled && runtime_context_.rank() == 0) {
+            validation::write_layzer_irvine_timeline_atomic(
+                li_samples, diagnostics_cadence,
+                artifact_layout_.layzer_irvine_timeline_path());
+        }
+    });
 
     record_memory_sample("terminal");
 
     if (diagnostics_enabled) {
-        std::exception_ptr report_exception;
-        try {
-            write_validation_report(
-                final_force_balance_relative_residual,
-                max_force_balance_relative_residual);
-        } catch (...) {
-            report_exception = std::current_exception();
-        }
-        synchronize_exception_or_rethrow(
-            runtime_context_.mpi_active(),
-            report_exception,
-            runtime_context_.size(),
-            "Validation report publication");
+        run_mpi_stage(size, "Validation report publication", [&] {
+            write_validation_report(force_balance, li_max_ratio);
+        });
     }
-
-    std::exception_ptr memory_timeline_exception;
-    if (diagnostics_enabled && runtime_context_.rank() == 0) {
-        try {
-            write_memory_timeline();
-        } catch (...) {
-            memory_timeline_exception = std::current_exception();
-        }
-    }
-    synchronize_exception_or_rethrow(
-        runtime_context_.mpi_active(),
-        memory_timeline_exception,
-        runtime_context_.size(),
-        "Runtime memory timeline publication");
+    run_mpi_stage(size, "Runtime memory timeline publication", [&] {
+        write_memory_timeline();
+    });
 
     report_phase_timings();
 }
 
-} // namespace cosmo_nbody::runtime
+} // namespace hyowon::runtime

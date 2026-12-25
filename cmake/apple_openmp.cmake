@@ -1,93 +1,31 @@
-# Apple Clang OpenMP fallback: use FindOpenMP first, then supply libomp hints and retry.
-
-function(hyowon_prepare_apple_openmp_hints)
-    if(DEFINED HYOWON_ENABLE_OPENMP AND NOT HYOWON_ENABLE_OPENMP)
-        return()
+# Apple Clang ships no OpenMP runtime and does not look into Homebrew's keg-only
+# libomp. Give FindOpenMP the header and the library of one installation: that in
+# HYOWON_OPENMP_ROOT or, if this is not set, Homebrew's. It must probe them at
+# every configure. So drop what an earlier probe left in the cache or a toolchain
+# file has set, and pass both in ordinary variables, which leave nothing there.
+foreach(hyowon_openmp_result IN ITEMS
+        OpenMP_CXX_FLAGS OpenMP_CXX_LIB_NAMES OpenMP_CXX_INCLUDE_DIR OpenMP_libomp_LIBRARY)
+    unset(${hyowon_openmp_result})
+    unset(${hyowon_openmp_result} CACHE)
+endforeach()
+if(HYOWON_OPENMP_ROOT)
+    set(hyowon_openmp_roots "${HYOWON_OPENMP_ROOT}")
+else()
+    execute_process(COMMAND brew --prefix libomp OUTPUT_VARIABLE hyowon_openmp_roots
+        OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET TIMEOUT 10)
+    list(APPEND hyowon_openmp_roots /opt/homebrew/opt/libomp /usr/local/opt/libomp)
+endif()
+foreach(hyowon_openmp_root IN LISTS hyowon_openmp_roots)
+    find_library(hyowon_libomp omp PATHS "${hyowon_openmp_root}/lib" NO_DEFAULT_PATH)
+    if(hyowon_libomp AND EXISTS "${hyowon_openmp_root}/include/omp.h")
+        set(OpenMP_CXX_INCLUDE_DIR "${hyowon_openmp_root}/include")
+        set(OpenMP_libomp_LIBRARY "${hyowon_libomp}")
+        find_package(OpenMP QUIET COMPONENTS CXX)
     endif()
-
-    if(NOT APPLE OR NOT CMAKE_CXX_COMPILER_ID MATCHES "^(AppleClang|Clang)$")
-        return()
-    endif()
-
-    find_package(OpenMP QUIET COMPONENTS CXX)
+    unset(hyowon_libomp CACHE)
     if(OpenMP_CXX_FOUND)
-        return()
+        break()
     endif()
-
-    if(OpenMP_CXX_INCLUDE_DIR AND OpenMP_libomp_LIBRARY)
-        find_package(OpenMP QUIET COMPONENTS CXX)
-        return()
-    endif()
-
-    set(_hyowon_openmp_roots "")
-    if(HYOWON_OPENMP_ROOT)
-        list(APPEND _hyowon_openmp_roots "${HYOWON_OPENMP_ROOT}")
-    endif()
-    list(APPEND _hyowon_openmp_roots
-        "/opt/homebrew/opt/libomp"
-        "/usr/local/opt/libomp")
-
-    find_program(
-        HYOWON_HOMEBREW_EXECUTABLE
-        NAMES brew
-        HINTS /opt/homebrew/bin /usr/local/bin)
-    if(HYOWON_HOMEBREW_EXECUTABLE)
-        execute_process(
-            COMMAND "${HYOWON_HOMEBREW_EXECUTABLE}" --prefix libomp
-            RESULT_VARIABLE _hyowon_brew_libomp_result
-            OUTPUT_VARIABLE _hyowon_brew_libomp_prefix
-            ERROR_VARIABLE _hyowon_brew_libomp_error
-            OUTPUT_STRIP_TRAILING_WHITESPACE
-            ERROR_STRIP_TRAILING_WHITESPACE
-            TIMEOUT 10)
-        if(_hyowon_brew_libomp_result EQUAL 0
-           AND IS_DIRECTORY "${_hyowon_brew_libomp_prefix}")
-            list(PREPEND _hyowon_openmp_roots
-                "${_hyowon_brew_libomp_prefix}")
-        endif()
-    endif()
-    list(REMOVE_DUPLICATES _hyowon_openmp_roots)
-
-    if(NOT OpenMP_CXX_INCLUDE_DIR)
-        find_path(
-            _hyowon_openmp_include_dir
-            NAMES omp.h
-            HINTS ${_hyowon_openmp_roots}
-            PATH_SUFFIXES include
-            NO_DEFAULT_PATH)
-        if(_hyowon_openmp_include_dir)
-            set(
-                OpenMP_CXX_INCLUDE_DIR
-                "${_hyowon_openmp_include_dir}"
-                CACHE PATH
-                "C++ OpenMP header directory supplied to FindOpenMP"
-                FORCE)
-        endif()
-    endif()
-
-    if(NOT OpenMP_libomp_LIBRARY)
-        find_library(
-            _hyowon_openmp_library
-            NAMES omp libomp
-            HINTS ${_hyowon_openmp_roots}
-            PATH_SUFFIXES lib
-            NO_DEFAULT_PATH)
-        if(_hyowon_openmp_library)
-            set(
-                OpenMP_libomp_LIBRARY
-                "${_hyowon_openmp_library}"
-                CACHE FILEPATH
-                "LLVM OpenMP runtime supplied to FindOpenMP"
-                FORCE)
-        endif()
-    endif()
-
-    if(OpenMP_CXX_INCLUDE_DIR AND OpenMP_libomp_LIBRARY)
-        message(STATUS
-            "Retrying Apple OpenMP probe: include=${OpenMP_CXX_INCLUDE_DIR}; runtime=${OpenMP_libomp_LIBRARY}")
-        find_package(OpenMP QUIET COMPONENTS CXX)
-    elseif(HYOWON_OPENMP_ROOT)
-        message(WARNING
-            "HYOWON_OPENMP_ROOT='${HYOWON_OPENMP_ROOT}' does not provide both include/omp.h and a libomp runtime")
-    endif()
-endfunction()
+endforeach()
+# Without the flags the next configure also probes in its ordinary search.
+unset(OpenMP_CXX_FLAGS CACHE)

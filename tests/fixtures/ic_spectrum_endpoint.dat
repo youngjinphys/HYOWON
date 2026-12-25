@@ -1,0 +1,23 @@
+# Synthetic spectrum for a support-boundary test; not cosmological data.
+# The species, fidelity and normalization labels below are the bindings that
+# the generator requires of every table; they do not describe a source.
+# The last k is the corner mode (1,1,1) of a 13 Mpc/h box, sqrt(3) 2 pi / 13.
+# k_unit=h/Mpc
+# power_unit=(Mpc/h)^3
+# redshift=0
+# species=cold_plus_baryon
+# gauge=synchronous
+# fidelity=precision_boltzmann
+# normalization=sigma8_z0
+# normalization_value=0.8
+# nonlinear=false
+# massive_neutrino_sum_eV=0
+# h=0.7
+# omega_m=0.3
+# omega_b=0.05
+# omega_lambda=0.7
+# n_s=1
+0.01 1
+0.10000000000000001 1
+0.40000000000000002 3
+0.83713816810810038 1

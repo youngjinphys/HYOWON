@@ -15,25 +15,28 @@ set(
     CACHE PATH
     "Optional coherent FFTW installation prefix for headers, base/threads libraries, and FFTW-MPI")
 
-project(HYOWON VERSION 0.1.2 LANGUAGES CXX C)
+project(HYOWON VERSION 0.2.0 LANGUAGES CXX C)
 set(HYOWON_RELEASE_STAGE "Release")
 
 # Source provenance is refreshed before the executables build; see
 # cmake/capture_source_provenance.cmake and cmake/project.cmake. Git metadata
-# remains optional: source archives report an "unbound" source identity.
+# is optional: a source archive reports "unbound" for the commit, tree and state.
 find_package(Git QUIET)
 
-if(HYOWON_ENABLE_OPENMP)
-    include("${CMAKE_CURRENT_LIST_DIR}/cmake/apple_openmp.cmake")
-    hyowon_prepare_apple_openmp_hints()
+# Installed programs find HDF5 and FFTW in the directories they were linked from.
+set(CMAKE_INSTALL_RPATH_USE_LINK_PATH ON CACHE BOOL "Keep the library directories in installed programs")
 
-    if(NOT OpenMP_CXX_FOUND)
+if(HYOWON_ENABLE_OPENMP)
+    # Apple Clang has no OpenMP of its own, so a given root is the only choice.
+    if(NOT (HYOWON_OPENMP_ROOT AND CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang"))
         find_package(OpenMP QUIET COMPONENTS CXX)
     endif()
-
+    if(APPLE AND NOT OpenMP_CXX_FOUND)
+        include("${CMAKE_CURRENT_LIST_DIR}/cmake/apple_openmp.cmake")
+    endif()
     if(NOT OpenMP_CXX_FOUND)
         message(FATAL_ERROR
-            "OpenMP acceleration was requested but the C++ compiler/runtime probe failed. On macOS install libomp or set HYOWON_OPENMP_ROOT. For a serial CPU build, configure a fresh build directory with HYOWON_ENABLE_OPENMP=OFF.")
+            "OpenMP acceleration was requested but the C++ compiler/runtime probe failed. On macOS install libomp or set HYOWON_OPENMP_ROOT to a directory with include/omp.h and lib/libomp. For a serial CPU build, configure a fresh build directory with HYOWON_ENABLE_OPENMP=OFF.")
     endif()
 endif()
 
@@ -43,29 +46,14 @@ endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/project.cmake")
 
-# Numerical reducers and exact-boundary predicates depend on ordinary IEEE-754
-# evaluation order. Keep this as a numerical contract and propagate it to all
-# HYOWON C++ targets through hyowon_core.
+# Numerical reducers and exact-boundary predicates depend on the IEEE-754
+# evaluation order, in every target that links hyowon_core.
 target_compile_options(hyowon_core PUBLIC
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU,Clang,AppleClang>>:-fno-fast-math;-fno-unsafe-math-optimizations;-fno-associative-math;-fno-finite-math-only;-ffp-contract=off>
 )
 
-# MPI startup must agree configuration and runtime intent before the simulator
-# constructs rank-local runtime state. Serial builds retain the direct entry.
-if(HYOWON_ENABLE_MPI)
-    set_source_files_properties(app/hyowon.cpp PROPERTIES
-        COMPILE_DEFINITIONS "main=hyowon_program_main")
-    target_sources(hyowon PRIVATE app/hyowon_entry.cpp)
+option(HYOWON_BUILD_TESTING "Build the tests" OFF)
+if(HYOWON_BUILD_TESTING)
+    enable_testing()
+    add_subdirectory(tests)
 endif()
-
-set(CPACK_SOURCE_GENERATOR "TGZ;ZIP")
-set(CPACK_SOURCE_PACKAGE_FILE_NAME "HYOWON-v${PROJECT_VERSION}")
-set(CPACK_PACKAGE_CHECKSUM SHA256)
-# The tracked release tree defines the source surface. Exclude only VCS metadata,
-# generated build/runtime products, and transient local files.
-set(CPACK_SOURCE_IGNORE_FILES
-    "/\\.git($|/)" "/build[^/]*/" "/Build/" "/cmake-build[^/]*/"
-    "/run/" "/runs/" "/dist/" "/\\.venv/" "/__pycache__/"
-    "\\.pyc$" "\\.log$" "\\.tmp$" "\\.hdf5$" "\\.h5$" "\\.DS_Store$")
-set(CPACK_VERBATIM_VARIABLES YES)
-include(CPack)

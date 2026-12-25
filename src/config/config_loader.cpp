@@ -1,31 +1,60 @@
-// Public vocabulary and override value kinds are owned by ConfigSchema.
-#include "cosmo_nbody/config/config_loader.hpp"
-#include "cosmo_nbody/config/config_schema.hpp"
-#include "cosmo_nbody/io/content_hash.hpp"
+#include "hyowon/config/config_loader.hpp"
+#include "hyowon/io/content_hash.hpp"
+#include "hyowon/math/decimal_real.hpp"
 
 #include <toml++/toml.hpp>
 
-#include <array>
+#include <algorithm>
+#include <charconv>
 #include <cmath>
-#include <cstddef>
-#include <filesystem>
-#include <fstream>
-#include <iostream>
-#include <limits>
+#include <map>
+#include <optional>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <vector>
+#include <utility>
 
-namespace cosmo_nbody {
+// A malformed file has undefined behaviour in the parser of toml++ 3.4.
+static_assert(TOML_LIB_MAJOR == 3 && TOML_LIB_MINOR >= 5, "HYOWON needs toml++ 3.5 or a later 3.x");
+
+namespace hyowon {
 namespace config {
 
 namespace {
 
-constexpr std::size_t kMaximumConfigBytes = std::size_t{64} << 20;
+enum class ConfigValueKind {
+    Boolean,
+    SignedInteger,
+    UnsignedInteger,
+    Real,
+    String,
+    RealArray,
+};
+
+struct ConfigKey {
+    std::string_view section;
+    std::string_view name;
+    ConfigValueKind kind;
+};
+
+constexpr ConfigKey kConfigKeys[] = {
+#define HYOWON_CONFIG_KEY(section, name, kind) {section, name, ConfigValueKind::kind},
+#include "hyowon/config/config_keys.def"
+#undef HYOWON_CONFIG_KEY
+};
+
+const ConfigKey* find_config_key(std::string_view section, std::string_view name) {
+    const auto* const key = std::find_if(
+        std::begin(kConfigKeys), std::end(kConfigKeys), [&](const ConfigKey& candidate) {
+            return candidate.section == section && candidate.name == name;
+        });
+    return key == std::end(kConfigKeys) ? nullptr : key;
+}
 
 std::string source_suffix(const toml::node& node) {
+    if (!node.source().begin) return " (from --set)";
     std::ostringstream out;
     out << " at " << node.source().begin;
     return out.str();
@@ -38,10 +67,11 @@ std::string source_suffix(const toml::node& node) {
 }
 
 void reject_unknown_keys(const toml::table& tbl) {
-    const auto& schema = ConfigSchema::instance();
     for (const auto& [top_key, top_node] : tbl) {
         const std::string section_name(top_key.str());
-        if (!schema.has_section(section_name)) {
+        if (std::none_of(
+                std::begin(kConfigKeys), std::end(kConfigKeys),
+                [&](const ConfigKey& key) { return key.section == section_name; })) {
             throw_config_error(
                 "Unknown or unsupported config section '" + section_name + "'",
                 top_node);
@@ -54,7 +84,7 @@ void reject_unknown_keys(const toml::table& tbl) {
         }
         for (const auto& [key, node] : *section) {
             const std::string key_name(key.str());
-            if (!schema.has_key(section_name, key_name)) {
+            if (!find_config_key(section_name, key_name)) {
                 throw_config_error(
                     "Unknown or unsupported config key '"
                         + section_name + "." + key_name + "'",
@@ -70,6 +100,7 @@ const toml::node* get_optional(
     return table ? table->get(std::string(key)) : nullptr;
 }
 
+// After reject_unknown_keys, which refuses a section that is not a table.
 const toml::table& require_section(
     const toml::table& root,
     std::string_view section_name) {
@@ -79,14 +110,7 @@ const toml::table& require_section(
             "Scientific simulation configuration requires explicit ["
             + std::string(section_name) + "] section");
     }
-    const toml::table* section = node->as_table();
-    if (!section) {
-        throw_config_error(
-            "Config section '" + std::string(section_name)
-                + "' must be a TOML table",
-            *node);
-    }
-    return *section;
+    return *node->as_table();
 }
 
 const toml::node& require_key(
@@ -111,18 +135,6 @@ void require_keys(
     }
 }
 
-std::string require_string_key(
-    const toml::table& section,
-    std::string_view section_name,
-    std::string_view key) {
-    const toml::node& node = require_key(section, section_name, key);
-    if (auto value = node.value<std::string>()) return *value;
-    throw_config_error(
-        "Config key '" + std::string(section_name) + "." + std::string(key)
-            + "' must be a string",
-        node);
-}
-
 void reject_key_if_present(
     const toml::table& section,
     std::string_view section_name,
@@ -134,6 +146,102 @@ void reject_key_if_present(
                 + "' " + std::string(reason),
             *node);
     }
+}
+
+// The readers use value_exact: the permissive value() would read `h = true` or
+// `seed = true` as 1 and `deconvolve_cic = 1` as true.
+[[noreturn]] void reject_value(
+    std::string_view section_name,
+    std::string_view key,
+    std::string_view requirement,
+    const toml::node& node) {
+    throw_config_error(
+        "Config key '" + std::string(section_name) + "." + std::string(key)
+            + "' must " + std::string(requirement),
+        node);
+}
+
+std::optional<core::Real> finite_number(const toml::node& node) {
+    if (auto value = node.value_exact<core::Real>()) {
+        return std::isfinite(*value) ? value : std::nullopt;
+    }
+    if (auto integer = node.value_exact<std::int64_t>()) {
+        return static_cast<core::Real>(*integer);
+    }
+    return std::nullopt;
+}
+
+core::Real read_real(
+    const toml::table* table,
+    std::string_view section_name,
+    std::string_view key,
+    core::Real fallback) {
+    const toml::node* node = get_optional(table, key);
+    if (!node) return fallback;
+    if (auto value = finite_number(*node)) return *value;
+    reject_value(section_name, key, "be a finite number", *node);
+}
+
+std::uint64_t read_uint64(
+    const toml::table* table,
+    std::string_view section_name,
+    std::string_view key,
+    std::uint64_t fallback) {
+    const toml::node* node = get_optional(table, key);
+    if (!node) return fallback;
+    const auto value = node->value_exact<std::int64_t>();
+    if (!value) reject_value(section_name, key, "be an integer", *node);
+    if (*value < 0) reject_value(section_name, key, "be non-negative", *node);
+    return static_cast<std::uint64_t>(*value);
+}
+
+int read_int(
+    const toml::table* table,
+    std::string_view section_name,
+    std::string_view key,
+    int fallback) {
+    const toml::node* node = get_optional(table, key);
+    if (!node) return fallback;
+    const auto value = node->value_exact<std::int64_t>();
+    if (!value) reject_value(section_name, key, "be an integer", *node);
+    if (!std::in_range<int>(*value)) {
+        reject_value(section_name, key, "fit the supported int range", *node);
+    }
+    return static_cast<int>(*value);
+}
+
+bool read_bool(
+    const toml::table* table,
+    std::string_view section_name,
+    std::string_view key,
+    bool fallback) {
+    const toml::node* node = get_optional(table, key);
+    if (!node) return fallback;
+    if (auto value = node->value_exact<bool>()) return *value;
+    reject_value(section_name, key, "be a boolean", *node);
+}
+
+std::string read_string(
+    const toml::table* table,
+    std::string_view section_name,
+    std::string_view key,
+    std::string fallback) {
+    const toml::node* node = get_optional(table, key);
+    if (!node) return fallback;
+    const auto value = node->value_exact<std::string>();
+    if (!value) reject_value(section_name, key, "be a string", *node);
+    if (value->find('\0') != std::string::npos) {
+        reject_value(section_name, key, "be a NUL-free string", *node);
+    }
+    return *value;
+}
+
+ScratchMode read_scratch_mode(const toml::table* memory, std::string_view key) {
+    const toml::node* node = get_optional(memory, key);
+    if (!node) return ScratchMode::Memory;
+    const auto mode = parse_scratch_mode(read_string(memory, "memory", key, ""));
+    if (!mode) reject_value("memory", key, "be memory or disk", *node);
+    return *mode;
 }
 
 void require_explicit_scientific_configuration(const toml::table& root) {
@@ -150,7 +258,8 @@ void require_explicit_scientific_configuration(const toml::table& root) {
         {"comoving_size_Mpc_h", "particles_per_dimension", "pm_mesh_per_dimension"});
 
     const toml::table& gravity = require_section(root, "gravity");
-    const std::string solver = require_string_key(gravity, "gravity", "solver");
+    require_keys(gravity, "gravity", {"solver"});
+    const std::string solver = read_string(&gravity, "gravity", "solver", "");
     if (solver == "PM") {
         require_keys(gravity, "gravity", {"deconvolve_cic"});
     } else if (solver == "TreePM") {
@@ -167,7 +276,8 @@ void require_explicit_scientific_configuration(const toml::table& root) {
         {"start_redshift", "final_redshift", "delta_ln_a"});
 
     const toml::table& ic = require_section(root, "ic");
-    const std::string ic_mode = require_string_key(ic, "ic", "mode");
+    require_keys(ic, "ic", {"mode"});
+    const std::string ic_mode = read_string(&ic, "ic", "mode", "");
     if (ic_mode == "generate") {
         require_keys(
             ic,
@@ -194,142 +304,6 @@ void require_explicit_scientific_configuration(const toml::table& root) {
     (void)require_key(output, "output", "snapshot_scale_factors");
 }
 
-core::Real read_real(
-    const toml::table* table,
-    std::string_view section_name,
-    std::string_view key,
-    core::Real fallback) {
-    const toml::node* node = get_optional(table, key);
-    if (!node) return fallback;
-    if (auto value = node->value<core::Real>()) return *value;
-    if (auto integer = node->value<std::int64_t>()) {
-        return static_cast<core::Real>(*integer);
-    }
-    throw_config_error(
-        "Config key '" + std::string(section_name) + "." + std::string(key)
-            + "' must be numeric",
-        *node);
-}
-
-std::uint64_t read_uint64(
-    const toml::table* table,
-    std::string_view section_name,
-    std::string_view key,
-    std::uint64_t fallback) {
-    const toml::node* node = get_optional(table, key);
-    if (!node) return fallback;
-    if (auto value = node->value<std::int64_t>()) {
-        if (*value < 0) {
-            throw_config_error(
-                "Config key '" + std::string(section_name) + "."
-                    + std::string(key) + "' must be non-negative",
-                *node);
-        }
-        return static_cast<std::uint64_t>(*value);
-    }
-    throw_config_error(
-        "Config key '" + std::string(section_name) + "." + std::string(key)
-            + "' must be an integer",
-        *node);
-}
-
-int read_int(
-    const toml::table* table,
-    std::string_view section_name,
-    std::string_view key,
-    int fallback) {
-    const toml::node* node = get_optional(table, key);
-    if (!node) return fallback;
-    if (auto value = node->value<std::int64_t>()) {
-        if (*value < static_cast<std::int64_t>(std::numeric_limits<int>::min())
-            || *value > static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
-            throw_config_error(
-                "Config key '" + std::string(section_name) + "."
-                    + std::string(key) + "' does not fit the supported int range",
-                *node);
-        }
-        return static_cast<int>(*value);
-    }
-    throw_config_error(
-        "Config key '" + std::string(section_name) + "." + std::string(key)
-            + "' must be an integer",
-        *node);
-}
-
-bool read_bool(
-    const toml::table* table,
-    std::string_view section_name,
-    std::string_view key,
-    bool fallback) {
-    const toml::node* node = get_optional(table, key);
-    if (!node) return fallback;
-    if (auto value = node->value<bool>()) return *value;
-    throw_config_error(
-        "Config key '" + std::string(section_name) + "." + std::string(key)
-            + "' must be a boolean",
-        *node);
-}
-
-std::string read_string(
-    const toml::table* table,
-    std::string_view section_name,
-    std::string_view key,
-    std::string fallback) {
-    const toml::node* node = get_optional(table, key);
-    if (!node) return fallback;
-    if (auto value = node->value<std::string>()) {
-        if (value->find('\0') != std::string::npos) {
-            throw_config_error(
-                "Config key '" + std::string(section_name) + "."
-                    + std::string(key) + "' must be a NUL-free string",
-                *node);
-        }
-        return *value;
-    }
-    throw_config_error(
-        "Config key '" + std::string(section_name) + "." + std::string(key)
-            + "' must be a string",
-        *node);
-}
-
-void require_regular_input_file(
-    const std::string& path,
-    const char* config_key) {
-    if (path.empty()) {
-        throw std::invalid_argument(
-            std::string(config_key) + " must not be empty");
-    }
-    std::error_code ec;
-    const std::filesystem::path input(path);
-    const bool regular = std::filesystem::is_regular_file(input, ec);
-    if (ec || !regular) {
-        throw std::invalid_argument(
-            std::string(config_key)
-            + " must name an existing regular file under the current runtime path semantics: '"
-            + path + "'");
-    }
-}
-
-void require_optional_sha256(
-    const std::string& value,
-    const char* config_key) {
-    if (value.empty()) return;
-    if (value.size() != 64U) {
-        throw std::invalid_argument(
-            std::string(config_key)
-            + " must contain exactly 64 lowercase hexadecimal characters");
-    }
-    for (const char character : value) {
-        const bool decimal = character >= '0' && character <= '9';
-        const bool lower_hex = character >= 'a' && character <= 'f';
-        if (!decimal && !lower_hex) {
-            throw std::invalid_argument(
-                std::string(config_key)
-                + " must contain exactly 64 lowercase hexadecimal characters");
-        }
-    }
-}
-
 [[noreturn]] void throw_override_value_error(
     const std::string& dotted_key,
     const std::string& expected) {
@@ -337,48 +311,25 @@ void require_optional_sha256(
         "Override '" + dotted_key + "' requires " + expected);
 }
 
-std::int64_t parse_signed_override(
+// A decimal integer in TOML's signed domain: digits, after a sign or none.
+std::int64_t parse_integer_override(
     const std::string& dotted_key,
     const std::string& raw) {
-    try {
-        std::size_t consumed = 0;
-        const long long value = std::stoll(raw, &consumed);
-        if (consumed == raw.size()) return static_cast<std::int64_t>(value);
-    } catch (...) {
+    const char* begin = raw.data();
+    const char* const end = begin + raw.size();
+    if (raw.size() > 1 && raw[0] == '+' && raw[1] != '-') ++begin;
+    std::int64_t value = 0;
+    const auto [stop, error] = std::from_chars(begin, end, value);
+    if (error != std::errc{} || stop != end) {
+        throw_override_value_error(dotted_key, "an integer");
     }
-    throw_override_value_error(dotted_key, "a signed integer");
-}
-
-std::int64_t parse_unsigned_override(
-    const std::string& dotted_key,
-    const std::string& raw) {
-    if (!raw.empty() && raw.front() == '-') {
-        throw_override_value_error(dotted_key, "a non-negative integer");
-    }
-    try {
-        std::size_t consumed = 0;
-        const unsigned long long value = std::stoull(raw, &consumed);
-        if (consumed == raw.size()
-            && value <= static_cast<unsigned long long>(
-                std::numeric_limits<std::int64_t>::max())) {
-            return static_cast<std::int64_t>(value);
-        }
-    } catch (...) {
-    }
-    throw_override_value_error(
-        dotted_key,
-        "a non-negative integer representable by TOML's signed integer domain");
+    return value;
 }
 
 core::Real parse_real_override(
     const std::string& dotted_key,
     const std::string& raw) {
-    try {
-        std::size_t consumed = 0;
-        const core::Real value = std::stod(raw, &consumed);
-        if (consumed == raw.size() && std::isfinite(value)) return value;
-    } catch (...) {
-    }
+    if (auto value = math::decimal_real(raw)) return *value;
     throw_override_value_error(dotted_key, "a finite real number");
 }
 
@@ -396,128 +347,80 @@ void insert_override_value(
             }
             throw_override_value_error(dotted_key, "true or false");
         case ConfigValueKind::SignedInteger:
-            table.insert_or_assign(
-                key, parse_signed_override(dotted_key, raw_value));
-            return;
         case ConfigValueKind::UnsignedInteger:
             table.insert_or_assign(
-                key, parse_unsigned_override(dotted_key, raw_value));
+                key, parse_integer_override(dotted_key, raw_value));
             return;
         case ConfigValueKind::Real:
             table.insert_or_assign(
                 key, parse_real_override(dotted_key, raw_value));
             return;
         case ConfigValueKind::String:
-            if (raw_value.find('\0') != std::string::npos) {
-                throw_override_value_error(dotted_key, "a NUL-free string");
-            }
             table.insert_or_assign(key, raw_value);
             return;
         case ConfigValueKind::RealArray:
-            throw std::runtime_error(
-                "Override '" + dotted_key
-                + "' is array-valued and cannot be changed by scalar --set");
+            break;  // apply_overrides refuses arrays
     }
     throw std::logic_error("Unhandled ConfigValueKind");
 }
 
-void apply_overrides(
-    toml::table& tbl,
-    int argc,
-    const char* const* argv) {
-    if (!argv) return;
-    const auto& schema = ConfigSchema::instance();
-    for (int idx = 0; idx < argc; ++idx) {
-        const std::string arg = argv[idx];
-        if (arg != "--set") continue;
-        if (idx + 1 >= argc) {
-            throw std::runtime_error(
-                "Override flag --set requires section.key=value");
-        }
+using OverrideRecords = std::map<std::string, std::pair<std::string, std::string>>;
 
-        const std::string kv = argv[++idx];
+const char* override_kind_name(ConfigValueKind kind) {
+    switch (kind) {
+        case ConfigValueKind::Boolean: return "boolean";
+        case ConfigValueKind::SignedInteger: return "signed_integer";
+        case ConfigValueKind::UnsignedInteger: return "unsigned_integer";
+        case ConfigValueKind::Real: return "real";
+        case ConfigValueKind::String: return "string";
+        case ConfigValueKind::RealArray: return "real_array";
+    }
+    throw std::logic_error("Unhandled ConfigValueKind");
+}
+
+// After reject_unknown_keys.
+OverrideRecords apply_overrides(
+    toml::table& tbl,
+    std::span<const std::string> overrides) {
+    OverrideRecords records;
+    for (const std::string& kv : overrides) {
         const auto pos = kv.find('=');
-        if (pos == std::string::npos) {
+        const std::string dotted_key = kv.substr(0, pos);
+        const auto dot_pos = dotted_key.find('.');
+        if (pos == std::string::npos || dot_pos == std::string::npos) {
             throw std::runtime_error(
                 "Overrides must use --set section.key=value");
         }
-        const std::string dotted_key = kv.substr(0, pos);
         const std::string raw_value = kv.substr(pos + 1);
-        const auto dot_pos = dotted_key.find('.');
-        if (dot_pos == std::string::npos
-            || dot_pos == 0
-            || dot_pos == dotted_key.size() - 1
-            || dotted_key.find('.', dot_pos + 1) != std::string::npos) {
-            throw std::runtime_error(
-                "Overrides must use dotted keys: --set section.key=value");
-        }
-
         const std::string group = dotted_key.substr(0, dot_pos);
         const std::string subkey = dotted_key.substr(dot_pos + 1);
-        const ConfigKeySpec* spec = schema.find(group, subkey);
+        const ConfigKey* spec = find_config_key(group, subkey);
         if (!spec) {
             throw std::runtime_error(
                 "Unknown override key '" + dotted_key + "'");
         }
-        if (!spec->scalar_override_allowed()) {
+        if (spec->kind == ConfigValueKind::RealArray) {
             throw std::runtime_error(
                 "Override '" + dotted_key
                 + "' is not scalar and cannot be changed by --set");
         }
+        if (!records.emplace(dotted_key, std::make_pair(
+                override_kind_name(spec->kind), raw_value)).second) {
+            throw std::invalid_argument("Duplicate override key '" + dotted_key + "'");
+        }
 
-        toml::node* group_node = tbl.get(group);
-        if (!group_node) {
-            tbl.insert(group, toml::table{});
-            group_node = tbl.get(group);
-        }
-        if (!group_node || !group_node->is_table()) {
-            throw std::runtime_error(
-                "Override section '" + group + "' must be a TOML table");
-        }
         insert_override_value(
-            *group_node->as_table(),
+            *tbl.emplace<toml::table>(group).first->second.as_table(),
             subkey,
             dotted_key,
             raw_value,
             spec->kind);
     }
-}
-
-std::string read_config_bytes(const std::string& filepath) {
-    std::ifstream input(filepath, std::ios::binary);
-    if (!input) {
-        throw std::runtime_error(
-            "Failed to open config file: " + filepath);
-    }
-
-    std::string bytes;
-    std::array<char, 64 * 1024> buffer{};
-    for (;;) {
-        input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-        const std::streamsize count = input.gcount();
-        if (count > 0) {
-            const std::size_t amount = static_cast<std::size_t>(count);
-            if (amount > kMaximumConfigBytes - bytes.size()) {
-                throw std::runtime_error(
-                    "Configuration exceeds the 64 MiB admission bound");
-            }
-            bytes.append(buffer.data(), amount);
-        }
-        if (input.eof()) break;
-        if (!input) {
-            throw std::runtime_error(
-                "I/O failure while reading config file: " + filepath);
-        }
-    }
-    return bytes;
+    return records;
 }
 
 SimulationParameters build_parameters(
-    toml::table tbl,
-    int argc,
-    const char* const* argv) {
-    apply_overrides(tbl, argc, argv);
-    reject_unknown_keys(tbl);
+    toml::table tbl) {
     require_explicit_scientific_configuration(tbl);
 
     CosmologyParams c;
@@ -552,45 +455,59 @@ SimulationParameters build_parameters(
         if (g.solver == "PM") {
             for (const std::string_view key : {
                      "softening_comoving_Mpc_h",
+                     "softening_kernel",
                      "theta",
+                     "tree_multipole",
                      "split_scale_cells",
                      "cutoff_multiplier"}) {
-                if (const toml::node* node = get_optional(gravity, key)) {
-                    throw_config_error(
-                        "Config key 'gravity." + std::string(key)
-                            + "' is valid only for TreePM",
-                        *node);
-                }
+                reject_key_if_present(*gravity, "gravity", key, "is valid only for TreePM");
             }
         }
         g.eps = read_real(
             gravity, "gravity", "softening_comoving_Mpc_h", g.eps);
+        if (const auto* node = get_optional(gravity, "softening_kernel")) {
+            const auto parsed = gravity::parse_softening_kernel(
+                read_string(gravity, "gravity", "softening_kernel", ""));
+            if (!parsed) {
+                throw_config_error("gravity.softening_kernel must be one of: "
+                    + std::string(gravity::SOFTENING_KERNEL_NAMES), *node);
+            }
+            g.softening_kernel = *parsed;
+        }
         g.theta = read_real(gravity, "gravity", "theta", g.theta);
+        if (const auto* node = get_optional(gravity, "tree_multipole")) {
+            const auto parsed = gravity::parse_tree_multipole(
+                read_string(gravity, "gravity", "tree_multipole", ""));
+            if (!parsed) {
+                throw_config_error("gravity.tree_multipole must be one of: "
+                    + std::string(gravity::TREE_MULTIPOLE_NAMES), *node);
+            }
+            g.tree_multipole = *parsed;
+        }
         g.split_scale_cells = read_real(
             gravity, "gravity", "split_scale_cells", g.split_scale_cells);
         g.cutoff_multiplier = read_real(
             gravity, "gravity", "cutoff_multiplier", g.cutoff_multiplier);
         if (g.solver == "TreePM") {
-            if (const toml::node* node = get_optional(
-                    gravity, "deconvolve_cic")) {
-                const bool requested = read_bool(
-                    gravity,
-                    "gravity",
-                    "deconvolve_cic",
-                    true);
-                if (!requested) {
-                    throw_config_error(
-                        "Config key 'gravity.deconvolve_cic' cannot be false for TreePM; the maintained TreePM PM leg compensates both CIC deposition and CIC force interpolation",
-                        *node);
-                }
+            if (!read_bool(gravity, "gravity", "deconvolve_cic", true)) {
+                throw_config_error(
+                    "Config key 'gravity.deconvolve_cic' cannot be false for TreePM; its mesh force compensates both CIC deposition and CIC force interpolation",
+                    *get_optional(gravity, "deconvolve_cic"));
             }
             g.deconvolve_cic = true;
+            reject_key_if_present(
+                *gravity, "gravity", "allow_amplified_lattice_images", "is valid only for PM");
         } else {
             g.deconvolve_cic = read_bool(
                 gravity,
                 "gravity",
                 "deconvolve_cic",
                 false);
+            g.allow_amplified_lattice_images = read_bool(
+                gravity,
+                "gravity",
+                "allow_amplified_lattice_images",
+                g.allow_amplified_lattice_images);
         }
     }
 
@@ -605,89 +522,57 @@ SimulationParameters build_parameters(
     if (auto ic = tbl["ic"].as_table()) {
         i.mode = read_string(ic, "ic", "mode", i.mode);
         if (i.mode == "generate") {
-            // These keys are all required before this point. Literal fallbacks
-            // are therefore unreachable; importantly, seed=0 and mesh=0 are
-            // explicit user values rather than borrowed struct defaults.
-            i.lpt_order = read_int(ic, "ic", "lpt_order", 0);
-            i.seed = read_uint64(ic, "ic", "seed", 0);
+            i.lpt_order = read_int(ic, "ic", "lpt_order", i.lpt_order);
+            i.seed = read_uint64(ic, "ic", "seed", i.seed);
             i.mesh_per_dimension = read_uint64(
-                ic, "ic", "mesh_per_dimension", 0);
+                ic, "ic", "mesh_per_dimension", i.mesh_per_dimension);
             if (ic->contains("max_mode_per_axis")) {
-                i.max_mode_per_axis = read_uint64(
-                    ic, "ic", "max_mode_per_axis", 0);
+                i.max_mode_per_axis = read_uint64(ic, "ic", "max_mode_per_axis", 0);
             }
             i.power_spectrum_file = read_string(
-                ic, "ic", "power_spectrum_file", "");
+                ic, "ic", "power_spectrum_file", i.power_spectrum_file);
             i.power_spectrum_redshift = read_real(
-                ic,
-                "ic",
-                "power_spectrum_redshift",
-                std::numeric_limits<core::Real>::quiet_NaN());
+                ic, "ic", "power_spectrum_redshift", i.power_spectrum_redshift);
             i.power_spectrum_fidelity = read_string(
-                ic, "ic", "power_spectrum_fidelity", "");
+                ic, "ic", "power_spectrum_fidelity", i.power_spectrum_fidelity);
             i.amplitude_mode = read_string(
-                ic, "ic", "amplitude_mode", "");
+                ic, "ic", "amplitude_mode", i.amplitude_mode);
             i.phase_pairing = read_string(
-                ic, "ic", "phase_pairing", "");
+                ic, "ic", "phase_pairing", i.phase_pairing);
         } else if (i.mode == "snapshot") {
             i.snapshot_file = read_string(
-                ic, "ic", "snapshot_file", "");
+                ic, "ic", "snapshot_file", i.snapshot_file);
             i.expected_snapshot_sha256 = read_string(
-                ic,
-                "ic",
-                "expected_snapshot_sha256",
-                "");
+                ic, "ic", "expected_snapshot_sha256", i.expected_snapshot_sha256);
         }
     }
 
-    require_optional_sha256(
-        i.expected_snapshot_sha256,
-        "ic.expected_snapshot_sha256");
-    if (!i.expected_snapshot_sha256.empty() && i.mode != "snapshot") {
+    if (!i.expected_snapshot_sha256.empty()
+        && !io::is_canonical_sha256(i.expected_snapshot_sha256)) {
         throw std::invalid_argument(
-            "ic.expected_snapshot_sha256 is valid only when ic.mode = 'snapshot'");
+            "ic.expected_snapshot_sha256 must contain exactly 64 lowercase hexadecimal characters");
     }
-
-    // Interpret input paths exactly as runtime does: relative to process cwd.
-    if (i.mode == "generate") {
-        require_regular_input_file(
-            i.power_spectrum_file, "ic.power_spectrum_file");
-    } else if (i.mode == "snapshot") {
-        // The serial reader or distributed rank-0 reader admits the exact file.
-        // Config loading precedes MPI initialization; peers need not have the
-        // snapshot in their local filesystem. Keep syntax checks here only.
-        if (i.snapshot_file.empty()) {
-            throw std::invalid_argument("ic.snapshot_file must not be empty");
-        }
+    // Only the syntax of the path is checked here. Under MPI rank 0 alone opens
+    // the snapshot, so the other ranks need not have the file.
+    if (i.mode == "snapshot" && i.snapshot_file.empty()) {
+        throw std::invalid_argument("ic.snapshot_file must not be empty");
     }
 
     if (auto output = tbl["output"].as_table()) {
-        if (const auto* s_node = get_optional(
-                output, "snapshot_scale_factors")) {
-            const auto* s_arr = s_node->as_array();
-            if (!s_arr) {
-                throw_config_error(
-                    "Config key 'output.snapshot_scale_factors' must be an array",
-                    *s_node);
+        const toml::node& targets = *output->get("snapshot_scale_factors");
+        if (!targets.is_array()) {
+            reject_value("output", "snapshot_scale_factors", "be an array", targets);
+        }
+        for (const auto& elem : *targets.as_array()) {
+            const auto value = finite_number(elem);
+            if (!value) {
+                reject_value("output", "snapshot_scale_factors",
+                             "contain only finite numbers", elem);
             }
-            o.snapshot_scale_factors.clear();
-            for (const auto& elem : *s_arr) {
-                if (auto value = elem.value<core::Real>()) {
-                    o.snapshot_scale_factors.push_back(*value);
-                } else if (auto integer = elem.value<std::int64_t>()) {
-                    o.snapshot_scale_factors.push_back(
-                        static_cast<core::Real>(*integer));
-                } else {
-                    throw_config_error(
-                        "Config key 'output.snapshot_scale_factors' must contain only numbers",
-                        elem);
-                }
-            }
+            o.snapshot_scale_factors.push_back(*value);
         }
 
-        if (get_optional(output, "format") != nullptr) {
-            o.formats = {read_string(output, "output", "format", "hdf5")};
-        }
+        o.format = read_string(output, "output", "format", o.format);
         o.restart_cadence_steps = read_uint64(
             output,
             "output",
@@ -715,6 +600,8 @@ SimulationParameters build_parameters(
             "diagnostics",
             "write_diagnostics",
             v.write_diagnostics);
+        v.cadence_steps = read_uint64(
+            diagnostics, "diagnostics", "cadence_steps", v.cadence_steps);
     }
 
     if (auto runtime = tbl["runtime"].as_table()) {
@@ -725,18 +612,13 @@ SimulationParameters build_parameters(
     }
 
     if (auto memory = tbl["memory"].as_table()) {
-        m.ic_scratch_mode = parse_scratch_mode(read_string(
-            memory,
-            "memory",
-            "ic_scratch_mode",
-            std::string(scratch_mode_name(m.ic_scratch_mode))));
-        m.evolution_scratch_mode = parse_scratch_mode(read_string(
-            memory,
-            "memory",
-            "evolution_scratch_mode",
-            std::string(scratch_mode_name(m.evolution_scratch_mode))));
+        m.ic_scratch_mode = read_scratch_mode(memory, "ic_scratch_mode");
+        m.evolution_scratch_mode =
+            read_scratch_mode(memory, "evolution_scratch_mode");
         m.scratch_directory = read_string(
             memory, "memory", "scratch_directory", m.scratch_directory);
+        m.low_memory_checkpoints = read_bool(
+            memory, "memory", "low_memory_checkpoints", false);
     }
 
     return SimulationParameters(c, b, g, t, i, o, r, v, m);
@@ -744,33 +626,41 @@ SimulationParameters build_parameters(
 
 } // namespace
 
-LoadedSimulationConfig ConfigLoader::load_with_identity(
+SimulationParameters ConfigLoader::load_with_identity(
     const std::string& filepath,
-    int argc,
-    const char* const* argv) {
-    const std::string bytes = read_config_bytes(filepath);
+    std::span<const std::string> overrides) {
+    const std::string bytes = io::read_regular_file(filepath, "Configuration");
 
     toml::table tbl;
     try {
         tbl = toml::parse(bytes, filepath);
     } catch (const toml::parse_error& err) {
-        std::cerr << "TOML parse error: " << err.description()
-                  << " at " << err.source().begin << "\n";
-        throw std::runtime_error("Failed to parse config file");
+        std::ostringstream message;
+        message << "Failed to parse config file: " << filepath << ": "
+                << err.description() << " at " << err.source().begin;
+        throw std::runtime_error(message.str());
     }
 
-    LoadedSimulationConfig loaded{
-        build_parameters(std::move(tbl), argc, argv),
-        io::sha256_text(bytes)};
-    return loaded;
-}
-
-SimulationParameters ConfigLoader::load(
-    const std::string& filepath,
-    int argc,
-    const char* const* argv) {
-    return load_with_identity(filepath, argc, argv).parameters;
+    reject_unknown_keys(tbl);
+    const auto applied = apply_overrides(tbl, overrides);
+    auto parameters = build_parameters(std::move(tbl));
+    parameters.config_file_sha256_ = io::sha256_text(bytes);
+    std::string identity;
+    const auto frame = [&identity](std::string_view value) {
+        identity += std::to_string(value.size());
+        identity += ':';
+        identity.append(value.data(), value.size());
+    };
+    frame("hyowon-effective-config-v1");
+    frame(parameters.config_file_sha256_);
+    for (const auto& [key, record] : applied) {
+        frame(key);
+        frame(record.first);
+        frame(record.second);
+    }
+    parameters.effective_config_sha256_ = io::sha256_text(identity);
+    return parameters;
 }
 
 } // namespace config
-} // namespace cosmo_nbody
+} // namespace hyowon

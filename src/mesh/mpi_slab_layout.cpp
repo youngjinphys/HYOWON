@@ -1,99 +1,46 @@
-#include "cosmo_nbody/mesh/mpi_slab_layout.hpp"
-
-#include "cosmo_nbody/mesh/mpi_fft_allocation_layout.hpp"
-#include "cosmo_nbody/runtime/mpi_collective_stage.hpp"
+#include "hyowon/mesh/mpi_slab_layout.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
+#include <string>
 
-#ifdef COSMO_NBODY_HAS_FFTW_MPI
-#include <mpi.h>
-#endif
+namespace hyowon::mesh {
 
-namespace cosmo_nbody {
-namespace mesh {
-namespace {
-
-MpiSlabLayout deterministic_fallback_layout(
-    std::size_t n0,
-    int rank,
-    int size) {
-    if (n0 == 0) {
-        throw std::invalid_argument("MPI slab global extent must be positive");
+void require_slab_on_every_rank(std::size_t n, int size) {
+    if (mpi_slab_layout(n, size - 1, size).count == 0) {
+        throw std::invalid_argument(
+            "Mesh " + std::to_string(n) + " cannot be shared by "
+            + std::to_string(size) + " MPI ranks: with "
+            + std::to_string(mpi_slab_block(n, size))
+            + " planes per rank the last rank gets none, and every rank must "
+              "own at least one mesh plane");
     }
-    if (size < 1 || rank < 0 || rank >= size) {
-        throw std::invalid_argument("MPI slab rank topology is invalid");
-    }
-
-    const std::size_t size_u = static_cast<std::size_t>(size);
-    const std::size_t rank_u = static_cast<std::size_t>(rank);
-    const std::size_t base = n0 / size_u;
-    const std::size_t remainder = n0 % size_u;
-    const std::size_t count = base + (rank_u < remainder ? 1U : 0U);
-    const std::size_t start = rank_u * base + std::min(rank_u, remainder);
-    return {start, count};
 }
 
-#ifdef COSMO_NBODY_HAS_FFTW_MPI
-bool live_fftw_mpi_world(int& world_size) {
-    int initialized = 0;
-    int finalized = 0;
-    if (MPI_Initialized(&initialized) != MPI_SUCCESS || !initialized) {
-        return false;
+// FFTW-MPI passes the length of a transpose message to MPI as an int without
+// checking it. A transform moves data between the x planes and the N*(N/2+1)
+// modes of one plane, which the ranks share in blocks of the same kind. Ranks p
+// and q exchange 2*planes(p)*modes(q) reals in one direction and
+// 2*planes(q)*modes(p) in the other. Rank 0 has the largest share of both and
+// rank 1 the next; a rank sends itself nothing.
+void require_fftw_mpi_message_counts(std::size_t n, int size) {
+    if (size < 2) return;
+    constexpr int max_count = std::numeric_limits<int>::max();
+    const std::size_t modes = n * (n / 2 + 1);
+    const auto message = [&](int planes_of, int modes_of) {
+        // Exact near the limit, and without overflow above it.
+        return 2.0 * static_cast<double>(mpi_slab_layout(n, planes_of, size).count)
+            * static_cast<double>(mpi_slab_layout(modes, modes_of, size).count);
+    };
+    const double one_mesh_plane = static_cast<double>(n) * static_cast<double>(n);
+    if (std::max({message(0, 1), message(1, 0), one_mesh_plane}) > max_count) {
+        throw std::overflow_error(
+            "The MPI solver cannot use mesh " + std::to_string(n) + " on "
+            + std::to_string(size) + " ranks: one message would hold more than "
+            + std::to_string(max_count)
+            + " reals, the largest MPI count. Use more ranks");
     }
-    if (MPI_Finalized(&finalized) != MPI_SUCCESS || finalized) {
-        return false;
-    }
-    runtime::require_active_mpi_main_thread(
-        "FFTW slab ownership query");
-    if (MPI_Comm_size(MPI_COMM_WORLD, &world_size) != MPI_SUCCESS) {
-        throw std::runtime_error(
-            "Failed to query MPI_COMM_WORLD for slab ownership");
-    }
-    return true;
-}
-#endif
-
-} // namespace
-
-MpiSlabLayout mpi_slab_layout(
-    std::size_t n0,
-    int rank,
-    int size) {
-#ifdef COSMO_NBODY_HAS_FFTW_MPI
-    int live_size = 0;
-    if (live_fftw_mpi_world(live_size)) {
-        if (size != live_size) {
-            throw std::invalid_argument(
-                "Requested slab topology differs from active MPI_COMM_WORLD");
-        }
-        return shared_mpi_fft_communicator_layout(n0)
-            .rank_layout(rank)
-            .slab();
-    }
-#endif
-    return deterministic_fallback_layout(n0, rank, size);
 }
 
-bool mpi_slab_layout_has_empty_rank(
-    std::size_t n0,
-    int size) {
-    if (size < 1) {
-        throw std::invalid_argument("MPI slab size must be positive");
-    }
-#ifdef COSMO_NBODY_HAS_FFTW_MPI
-    int live_size = 0;
-    if (live_fftw_mpi_world(live_size)) {
-        if (size != live_size) {
-            throw std::invalid_argument(
-                "Requested slab topology differs from active MPI_COMM_WORLD");
-        }
-        return shared_mpi_fft_communicator_layout(n0)
-            .minimum_local_n0() == 0;
-    }
-#endif
-    return deterministic_fallback_layout(n0, size - 1, size).count == 0;
-}
-
-} // namespace mesh
-} // namespace cosmo_nbody
+} // namespace hyowon::mesh

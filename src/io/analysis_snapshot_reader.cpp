@@ -1,80 +1,35 @@
-#include "cosmo_nbody/io/analysis_snapshot_reader.hpp"
+#include "hyowon/io/analysis_snapshot_reader.hpp"
 
-#include "cosmo_nbody/io/content_hash.hpp"
-#include "cosmo_nbody/io/snapshot_io.hpp"
-#include "cosmo_nbody/io/verified_snapshot_source.hpp"
+#include "hyowon/io/snapshot_io.hpp"
+#include "hyowon/math/mpi_exact_nonnegative_sum.hpp"
 
-#include <cstdint>
-#include <limits>
+#include <optional>
 #include <stdexcept>
-#include <utility>
 
-namespace cosmo_nbody::io {
+namespace hyowon::io {
 
-void AnalysisSnapshotReader::read_complete(
-    const std::string& filename,
-    const SnapshotDescriptor& descriptor,
-    core::ParticleStore& particles,
-    core::Real& scale_factor) {
-    if (descriptor.particle_count == 0
-        || descriptor.particles_per_dimension == 0
-        || descriptor.pm_mesh_per_dimension == 0
-        || !is_canonical_sha256(
-            descriptor.native_snapshot_object_sha256)) {
-        throw std::invalid_argument(
-            "Analysis snapshot descriptor is structurally incomplete");
+core::ParticleStore AnalysisSnapshot::read_particles(
+    std::size_t memory_budget_bytes) const {
+    // The reader allocates positions, momenta and IDs, plus masses for an
+    // explicit per-particle representation. It never allocates accelerations.
+    constexpr std::size_t row = 6 * sizeof(core::Real) + sizeof(core::ParticleId);
+    const std::size_t bytes_per_particle =
+        row + (descriptor.uniform_mass() ? 0 : sizeof(core::Real));
+    if (memory_budget_bytes != 0
+        && descriptor.particle_count > memory_budget_bytes / bytes_per_particle) {
+        throw std::invalid_argument("Analysis snapshot particle columns exceed --analysis-memory-budget-gib");
     }
-    if (descriptor.particle_count > static_cast<std::uint64_t>(
-            std::numeric_limits<std::size_t>::max())) {
-        throw std::overflow_error(
-            "Analysis snapshot descriptor particle count does not fit size_t");
-    }
-    const std::size_t expected =
-        static_cast<std::size_t>(descriptor.particle_count);
-    const SnapshotReadContext context{
-        descriptor.box_size_Mpc_h,
-        descriptor.omega_m,
-        descriptor.omega_lambda,
-        descriptor.hubble_param,
-        expected,
-    };
 
-    // Re-open the operator pathname only to admit an object whose complete
-    // content identity matches the descriptor-time object. All HDF5 payload
-    // reads then use the retained descriptor alias, so a later pathname rename
-    // cannot redirect ingestion to another snapshot.
-    VerifiedSnapshotSource source(
-        filename, descriptor.native_snapshot_object_sha256);
-    core::ParticleStore candidate;
-    core::Real candidate_scale_factor = 0.0;
-    read_snapshot_with_context(
-        context,
-        source.hdf5_read_path(),
-        candidate,
-        candidate_scale_factor,
-        SnapshotReadPolicy::AnalysisSubset,
-        SnapshotPopulationAdmission::exact(expected));
-
-    // Re-hash that same opened object before publishing anything. This rejects
-    // in-place mutation during HDF5 ingestion as well as pathname ABA, while
-    // keeping caller-visible state transactional on every failure.
+    core::ParticleStore particles = read_snapshot_particles(
+        source.hdf5_file_id(), descriptor, descriptor.box_size_Mpc_h, 0,
+        descriptor.particle_count);
     source.verify_unchanged();
-
-    // Descriptor and payload epochs are the same stored binary64 attribute,
-    // not independently recomputed physical estimates. Any bitwise numerical
-    // disagreement means the payload is not the immutable descriptor object
-    // admitted by this reader and must fail closed.
-    if (candidate_scale_factor != descriptor.scale_factor) {
-        throw std::runtime_error(
-            "Analysis snapshot payload epoch disagrees with its immutable descriptor");
+    if (!descriptor.uniform_mass()) {
+        require_total_mass(
+            math::exact_nonnegative_sum(particles.size(), particles.get_masses(), std::nullopt),
+            descriptor.omega_m, descriptor.box_size_Mpc_h, descriptor.particles_per_dimension);
     }
-    if (candidate.num_owned_particles() != expected) {
-        throw std::runtime_error(
-            "Analysis snapshot payload particle count disagrees with its immutable descriptor");
-    }
-
-    particles = std::move(candidate);
-    scale_factor = candidate_scale_factor;
+    return particles;
 }
 
-} // namespace cosmo_nbody::io
+} // namespace hyowon::io

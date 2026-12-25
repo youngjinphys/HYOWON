@@ -36,16 +36,23 @@ step_policy = "global"
 [output]
 snapshot_scale_factors = [0.105, 0.1111111111111111]
 format = "hdf5"
+# A checkpoint holds the full particle state (56 bytes per equal-mass
+# particle) and none is removed. Cadence 1 keeps this small example
+# restartable at every step; use a larger cadence, or 0 for none, for
+# larger runs.
 restart_cadence_steps = 1
 root_directory = "runs"
 run_label = "quickstart_generate"
 timestamped_run_directory = false
-snapshot_batch_particles = 64
 
 [diagnostics]
+# With TreePM the energy record can cost more than the force; see "Settings
+# for a larger run" in the user guide. Use false for larger runs, or measure
+# only every n-th step with cadence_steps = n.
 write_diagnostics = true
 
 [runtime]
+# 0 takes the number of threads that OpenMP offers.
 num_threads = 1
 mpi_enabled = false
 

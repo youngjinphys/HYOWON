@@ -1,135 +1,77 @@
 #pragma once
 
-#include <algorithm>
+#include "hyowon/config/simulation_parameters.hpp"
+#include "hyowon/io/persisted_text_limits.hpp"
+
 #include <cstdint>
-#include <cstring>
 #include <ios>
-#include <limits>
 #include <locale>
 #include <ostream>
+#include <sstream>
 #include <stdexcept>
-#include <streambuf>
 #include <string>
+#include <string_view>
 #include <utility>
 
-namespace cosmo_nbody::io::detail {
+namespace hyowon::io::detail {
 
-// Two-pass serializer: count and enforce the bound first, then fill one exactly
-// sized string. Both passes use std::ostream formatting to preserve bytes.
-class CountingTextBuffer final : public std::streambuf {
-public:
-    explicit CountingTextBuffer(std::size_t maximum_bytes) noexcept
-        : maximum_bytes_(maximum_bytes) {}
-
-    std::size_t size() const noexcept { return size_; }
-
-protected:
-    std::streamsize xsputn(
-        const char_type*,
-        std::streamsize count) override {
-        if (count < 0) {
-            throw std::length_error(
-                "Bounded text serializer received a negative write size");
-        }
-        const auto requested = static_cast<std::uintmax_t>(count);
-        const auto remaining = static_cast<std::uintmax_t>(
-            maximum_bytes_ - size_);
-        if (requested > remaining) {
-            throw std::length_error(
-                "Bounded text serializer exceeds its admitted byte limit");
-        }
-        size_ += static_cast<std::size_t>(count);
-        return count;
-    }
-
-    int_type overflow(int_type character) override {
-        if (traits_type::eq_int_type(character, traits_type::eof())) {
-            return traits_type::not_eof(character);
-        }
-        if (size_ == maximum_bytes_) {
-            throw std::length_error(
-                "Bounded text serializer exceeds its admitted byte limit");
-        }
-        ++size_;
-        return character;
-    }
-
-private:
-    std::size_t maximum_bytes_{0};
-    std::size_t size_{0};
-};
-
-class FixedTextBuffer final : public std::streambuf {
-public:
-    explicit FixedTextBuffer(std::string& output) noexcept
-        : output_(output) {}
-
-    std::size_t size() const noexcept { return size_; }
-
-protected:
-    std::streamsize xsputn(
-        const char_type* source,
-        std::streamsize count) override {
-        if (count < 0) {
-            throw std::length_error(
-                "Fixed text serializer received a negative write size");
-        }
-        const auto requested = static_cast<std::uintmax_t>(count);
-        const auto remaining = static_cast<std::uintmax_t>(
-            output_.size() - size_);
-        if (requested > remaining) {
-            throw std::length_error(
-                "Fixed text serializer exceeded its counted byte size");
-        }
-        const std::size_t bytes = static_cast<std::size_t>(count);
-        if (bytes != 0U) {
-            std::memcpy(output_.data() + size_, source, bytes);
-        }
-        size_ += bytes;
-        return count;
-    }
-
-    int_type overflow(int_type character) override {
-        if (traits_type::eq_int_type(character, traits_type::eof())) {
-            return traits_type::not_eof(character);
-        }
-        if (size_ == output_.size()) {
-            throw std::length_error(
-                "Fixed text serializer exceeded its counted byte size");
-        }
-        output_[size_++] = traits_type::to_char_type(character);
-        return character;
-    }
-
-private:
-    std::string& output_;
-    std::size_t size_{0};
-};
-
+// The text that `renderer` writes to an ostream in the classic locale with 17
+// digits. Readers refuse a longer text, so it must not be written.
 template <typename Renderer>
-void render_text(std::streambuf& buffer, Renderer&& renderer) {
-    std::ostream output(&buffer);
+std::string render_bounded_text(Renderer&& renderer) {
+    std::ostringstream output;
     output.imbue(std::locale::classic());
     output.exceptions(std::ios::badbit | std::ios::failbit);
     output.precision(17);
-    std::forward<Renderer>(renderer)(output);
-}
-
-template <typename Renderer>
-std::string render_bounded_text(
-    std::size_t maximum_bytes,
-    Renderer&& renderer) {
-    CountingTextBuffer counter(maximum_bytes);
-    render_text(counter, renderer);
-
-    std::string output(counter.size(), '\0');
-    FixedTextBuffer sink(output);
-    render_text(sink, std::forward<Renderer>(renderer));
-    if (sink.size() != output.size()) {
-        throw std::logic_error(
-            "Bounded text serializer emitted inconsistent pass lengths");
+    renderer(output);
+    std::string text = std::move(output).str();
+    if (text.size() > MAXIMUM_PERSISTED_PROVENANCE_TEXT_BYTES) {
+        throw std::length_error(
+            "Bounded text serializer exceeds its admitted byte limit");
     }
-    return output;
+    return text;
 }
 
-} // namespace cosmo_nbody::io::detail
+// The `key=value` lines of the identity texts that checkpoints and snapshots
+// record. Stored texts are compared byte for byte, so no line may change.
+struct KeyValueLines {
+    std::ostream& out;
+
+    // A string carries its length in bytes.
+    void string(const char* key, std::string_view value) {
+        out << key << '=' << value.size() << ':' << value << '\n';
+    }
+    void real(const char* key, core::Real value) { out << key << '=' << value << '\n'; }
+    void count(const char* key, std::uint64_t value) { out << key << '=' << value << '\n'; }
+    void flag(const char* key, bool value) { count(key, value ? 1 : 0); }
+
+    void cosmology_and_box(const config::SimulationParameters& config) {
+        const auto& cosmology = config.get_cosmology();
+        real("h", cosmology.h);
+        real("omega_m", cosmology.omega_m);
+        real("omega_lambda", cosmology.omega_lambda);
+        real("omega_b", cosmology.omega_b);
+        real("sigma8", cosmology.sigma8);
+        real("n_s", cosmology.n_s);
+
+        const auto& box = config.get_box();
+        real("box_L", box.L);
+        count("box_N", box.N);
+        count("box_N_mesh", box.N_mesh);
+    }
+
+    // Written only for a kernel or a node expansion that v0.1.2 lacks, so that
+    // every other text is that of v0.1.2. No record of the expansion means monopole.
+    void force_variants(const config::SimulationParameters& config) {
+        const auto kernel = config.softening_kernel();
+        if (kernel != gravity::SofteningKernel::Plummer) {
+            string("gravity_softening_kernel", gravity::softening_kernel_name(kernel));
+        }
+        const auto multipole = config.tree_multipole();
+        if (multipole != gravity::TreeMultipole::Monopole) {
+            string("gravity_tree_multipole", gravity::tree_multipole_name(multipole));
+        }
+    }
+};
+
+} // namespace hyowon::io::detail
